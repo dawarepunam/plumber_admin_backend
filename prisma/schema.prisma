@@ -1,0 +1,1093 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// -------------------------------------------------------------
+// ENUMS
+// -------------------------------------------------------------
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  SUPERVISOR
+  PLUMBER
+  CUSTOMER
+  DISPATCHER
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+  PENDING_VERIFICATION
+  BLOCKED
+}
+
+enum PlumberAvailability {
+  AVAILABLE
+  ON_JOB
+  ON_LEAVE
+  OFFLINE
+}
+
+enum VerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+  DOCUMENT_REQUESTED
+}
+
+enum PriorityLevel {
+  LOW
+  MEDIUM
+  HIGH
+  EMERGENCY
+}
+
+enum EnquiryStatus {
+  NEW
+  CONTACTED
+  QUOTATION_SENT
+  CONVERTED
+  CANCELLED
+  LOST
+}
+
+enum QuotationStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  EXPIRED
+}
+
+enum BookingStatus {
+  CONFIRMED
+  ASSIGNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  RESCHEDULED
+}
+
+enum JobStatus {
+  ASSIGNED
+  EN_ROUTE
+  ARRIVED
+  IN_PROGRESS
+  PAUSED
+  WAITING_FOR_MATERIALS
+  COMPLETED
+  INSPECTED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  PARTIALLY_PAID
+  REFUNDED
+  FAILED
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  UPI
+  BANK_TRANSFER
+  ONLINE
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  VOID
+  OVERDUE
+}
+
+enum InspectionStatus {
+  PENDING
+  PASSED
+  FAILED
+  NEEDS_REWORK
+}
+
+enum ComplaintStatus {
+  OPEN
+  UNDER_INVESTIGATION
+  RESOLVED
+  CLOSED
+}
+
+enum StockTransactionType {
+  OPENING
+  PURCHASE_RECEIPT
+  JOB_ISSUE
+  JOB_RETURN
+  ADJUSTMENT
+  WRITE_OFF
+}
+
+enum MaterialRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  FULFILLED
+  PARTIALLY_FULFILLED
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+// -------------------------------------------------------------
+// USER & AUTHENTICATION
+// -------------------------------------------------------------
+model User {
+  id              String         @id @default(uuid())
+  email           String         @unique
+  passwordHash    String?
+  firstName       String
+  lastName        String
+  phone           String?        @unique
+  avatarUrl       String?
+  role            UserRole       @default(ADMIN)
+  status          UserStatus     @default(ACTIVE)
+  googleId        String?        @unique
+  isGoogleUser    Boolean        @default(false)
+  lastLoginAt     DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  deletedAt       DateTime?
+
+  sessions        Session[]
+  auditLogs       AuditLog[]
+  supervisorProfile Supervisor?
+  plumberProfile  Plumber?
+  customerProfile Customer?
+  assignedJobs    Job[]          @relation("AssignedBy")
+  createdEnquiries Enquiry[]     @relation("EnquiryCreatedBy")
+  materialRequestsReviewed MaterialRequest[] @relation("ReviewedBy")
+  earningAdjustmentsMade JobEarningAdjustment[] @relation("AdjustedBy")
+  supervisorSalariesConfigured SupervisorSalary[] @relation("SalaryConfiguredBy")
+  supervisorPayrollsApproved SupervisorMonthlyPayroll[] @relation("PayrollApprovedBy")
+
+  @@index([email])
+  @@index([role, status])
+}
+
+model Session {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshToken String   @unique
+  userAgent    String?
+  ipAddress    String?
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+  revokedAt    DateTime?
+
+  @@index([userId])
+  @@index([refreshToken])
+}
+
+// -------------------------------------------------------------
+// CUSTOMER MODELS
+// -------------------------------------------------------------
+model Customer {
+  id            String            @id @default(uuid())
+  userId        String?           @unique
+  user          User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  customerId    String            @unique // e.g. CUST-1001
+  fullName      String
+  email         String            @unique
+  phone         String            @unique
+  alternatePhone String?
+  avatarUrl     String?
+  city          String
+  area          String
+  pinCode       String?
+  state         String?
+  status        UserStatus        @default(ACTIVE)
+  isBlacklisted Boolean           @default(false)
+  internalNotes String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+  deletedAt     DateTime?
+
+  addresses     CustomerAddress[]
+  enquiries     Enquiry[]
+  quotations    Quotation[]
+  bookings      Booking[]
+  invoices      Invoice[]
+  payments      Payment[]
+  complaints    Complaint[]
+  warranties    WarrantyAMC[]
+
+  @@index([customerId])
+  @@index([phone])
+  @@index([city, area])
+}
+
+model CustomerAddress {
+  id          String   @id @default(uuid())
+  customerId  String
+  customer    Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  title       String   // e.g., Home, Office, Villa
+  houseNumber String?
+  street      String?
+  addressLine String
+  area        String
+  city        String
+  state       String?
+  pinCode     String
+  landmark    String?
+  latitude    Float?
+  longitude   Float?
+  isDefault   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  bookings    Booking[]
+  jobs        Job[]
+  siteVisits  SiteVisitReview[]
+
+  @@index([customerId])
+}
+
+// -------------------------------------------------------------
+// SUPERVISOR MODEL
+// -------------------------------------------------------------
+model Supervisor {
+  id           String      @id @default(uuid())
+  userId       String      @unique
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  supervisorId String      @unique // e.g. SUP-2001
+  department   String?
+  assignedArea String?
+  phone        String
+  avatarUrl    String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  inspections  Inspection[]
+  plumbers     Plumber[]   @relation("SupervisorPlumbers")
+  salaryConfig SupervisorSalary?
+  payrolls     SupervisorMonthlyPayroll[]
+  siteVisits   SiteVisitReview[]
+  attendances  SupervisorAttendance[]
+
+  @@index([supervisorId])
+}
+
+// -------------------------------------------------------------
+// PLUMBER MODEL
+// -------------------------------------------------------------
+model Plumber {
+  id                 String             @id @default(uuid())
+  userId             String?            @unique
+  user               User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+  plumberId          String             @unique // e.g. PLMB-3001
+  fullName           String
+  phone              String             @unique
+  alternatePhone     String?
+  email              String?
+  avatarUrl          String?
+  experienceYears    Int                @default(1)
+  skills             String[]           // Array of skill tags
+  serviceAreas       String[]           // Array of covered localities
+  availability       PlumberAvailability @default(AVAILABLE)
+  verificationStatus VerificationStatus  @default(PENDING)
+  isBlacklisted      Boolean            @default(false)
+  hourlyRate         Decimal            @default(0.00) @db.Decimal(10, 2)
+  rating             Decimal            @default(5.00) @db.Decimal(3, 2)
+  supervisorId       String?
+  supervisor         Supervisor?        @relation("SupervisorPlumbers", fields: [supervisorId], references: [id], onDelete: SetNull)
+  internalNotes      String?
+  currentLatitude    Float?
+  currentLongitude   Float?
+  locationUpdatedAt  DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  deletedAt          DateTime?
+
+  documents          PlumberDocument[]
+  jobs               Job[]
+  locationHistory    LocationHistory[]
+  materialRequests   MaterialRequest[]
+  attendances        Attendance[]
+  complaints         Complaint[]
+  earnings           PlumberEarning[]
+  payoutBatches      DailyPayoutBatch[]
+  paymentMilestones  JobPaymentMilestone[]
+  earningAdjustments JobEarningAdjustment[]
+
+  @@index([plumberId])
+  @@index([availability])
+  @@index([verificationStatus])
+}
+
+model PlumberDocument {
+  id          String             @id @default(uuid())
+  plumberId   String
+  plumber     Plumber            @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  docType     String             // e.g. National ID, License, Certificate, Bank Details
+  documentUrl String
+  verified    Boolean            @default(false)
+  uploadedAt  DateTime           @default(now())
+
+  @@index([plumberId])
+}
+
+// -------------------------------------------------------------
+// LOCATION TRACKING
+// -------------------------------------------------------------
+model LocationHistory {
+  id         String   @id @default(uuid())
+  plumberId  String
+  plumber    Plumber  @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  jobId      String?
+  job        Job?     @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  latitude   Float
+  longitude  Float
+  speed      Float?
+  heading    Float?
+  battery    Int?
+  timestamp  DateTime @default(now())
+
+  @@index([plumberId, timestamp])
+}
+
+// -------------------------------------------------------------
+// SERVICES & CATEGORIES
+// -------------------------------------------------------------
+model ServiceCategory {
+  id          String    @id @default(uuid())
+  name        String    @unique
+  code        String    @unique
+  description String?
+  icon        String?
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  services    Service[]
+}
+
+model Service {
+  id          String          @id @default(uuid())
+  categoryId  String
+  category    ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name        String
+  code        String          @unique
+  description String?
+  basePrice   Decimal         @db.Decimal(10, 2)
+  estimatedMinutes Int        @default(60)
+  imageUrl    String?
+  isActive    Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  enquiries   Enquiry[]
+  bookings    Booking[]
+  quoteItems  QuotationItem[]
+  jobItems    Job[]
+
+  @@index([categoryId])
+}
+
+// -------------------------------------------------------------
+// ENQUIRIES & FOLLOW-UPS
+// -------------------------------------------------------------
+model Enquiry {
+  id             String         @id @default(uuid())
+  enquiryNumber  String         @unique // e.g. ENQ-5001
+  customerId     String
+  customer       Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  serviceId      String?
+  service        Service?       @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  serviceName    String?
+  description    String
+  locationArea   String
+  priority       PriorityLevel  @default(MEDIUM)
+  status         EnquiryStatus  @default(NEW)
+  createdById    String?
+  createdBy      User?          @relation("EnquiryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  photos         String[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  followUps      FollowUp[]
+  quotation      Quotation?
+  booking        Booking?
+
+  @@index([enquiryNumber])
+  @@index([status])
+  @@index([priority])
+  @@index([customerId])
+}
+
+model FollowUp {
+  id          String    @id @default(uuid())
+  enquiryId   String
+  enquiry     Enquiry   @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  notes       String
+  scheduledAt DateTime
+  completed   Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  @@index([enquiryId])
+}
+
+// -------------------------------------------------------------
+// QUOTATIONS
+// -------------------------------------------------------------
+model Quotation {
+  id              String          @id @default(uuid())
+  quotationNumber String          @unique // e.g. QUO-6001
+  customerId      String
+  customer        Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  enquiryId       String?         @unique
+  enquiry         Enquiry?        @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+  status          QuotationStatus @default(DRAFT)
+  subTotal        Decimal         @db.Decimal(10, 2)
+  taxRatePercent  Decimal         @default(18.0) @db.Decimal(5, 2)
+  taxAmount       Decimal         @db.Decimal(10, 2)
+  discountAmount  Decimal         @default(0.00) @db.Decimal(10, 2)
+  totalAmount     Decimal         @db.Decimal(10, 2)
+  validUntil      DateTime
+  termsConditions String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  items           QuotationItem[]
+  booking         Booking?
+
+  @@index([quotationNumber])
+  @@index([status])
+}
+
+model QuotationItem {
+  id          String    @id @default(uuid())
+  quotationId String
+  quotation   Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  serviceId   String?
+  service     Service?  @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  description String
+  quantity    Int       @default(1)
+  unitPrice   Decimal   @db.Decimal(10, 2)
+  totalPrice  Decimal   @db.Decimal(10, 2)
+
+  @@index([quotationId])
+}
+
+// -------------------------------------------------------------
+// BOOKINGS & JOBS
+// -------------------------------------------------------------
+model Booking {
+  id             String         @id @default(uuid())
+  bookingNumber  String         @unique // e.g. BKG-7001
+  customerId     String
+  customer       Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  addressId      String?
+  address        CustomerAddress? @relation(fields: [addressId], references: [id], onDelete: SetNull)
+  serviceId      String?
+  service        Service?       @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  enquiryId      String?        @unique
+  enquiry        Enquiry?       @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+  quotationId    String?        @unique
+  quotation      Quotation?     @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  status         BookingStatus  @default(CONFIRMED)
+  scheduledDate  DateTime
+  scheduledSlot  String         // e.g. 10:00 AM - 12:00 PM
+  estimatedCost  Decimal        @db.Decimal(10, 2)
+  notes          String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  job            Job?
+  invoices       Invoice[]
+  payments       Payment[]
+
+  @@index([bookingNumber])
+  @@index([status])
+  @@index([scheduledDate])
+}
+
+model Job {
+  id             String         @id @default(uuid())
+  jobNumber      String         @unique // e.g. JOB-8001
+  bookingId      String         @unique
+  booking        Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  serviceId      String?
+  service        Service?       @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  addressId      String?
+  address        CustomerAddress? @relation(fields: [addressId], references: [id], onDelete: SetNull)
+  plumberId      String?
+  plumber        Plumber?       @relation(fields: [plumberId], references: [id], onDelete: SetNull)
+  assignedById   String?
+  assignedBy     User?          @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+  status         JobStatus      @default(ASSIGNED)
+  priority       PriorityLevel  @default(MEDIUM)
+  startTime      DateTime?
+  completionTime DateTime?
+  beforePhotos   String[]
+  afterPhotos    String[]
+  plumberNotes   String?
+  customerSignature String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  locationTracks LocationHistory[]
+  statusHistory  JobStatusHistory[]
+  materialRequests MaterialRequest[]
+  inspections    Inspection[]
+  earning        PlumberEarning?
+  milestones     JobPaymentMilestone[]
+  earningAdjustments JobEarningAdjustment[]
+  siteVisits     SiteVisitReview[]
+
+  @@index([jobNumber])
+  @@index([status])
+  @@index([plumberId])
+}
+
+model JobStatusHistory {
+  id        String    @id @default(uuid())
+  jobId     String
+  job       Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  status    JobStatus
+  notes     String?
+  updatedAt DateTime  @default(now())
+
+  @@index([jobId])
+}
+
+// -------------------------------------------------------------
+// INVENTORY, MATERIALS & SUPPLIERS
+// -------------------------------------------------------------
+model Material {
+  id              String            @id @default(uuid())
+  itemCode        String            @unique // e.g. MAT-101
+  name            String
+  category        String            // Pipes, Valves, Fittings, Taps, etc.
+  unit            String            // pcs, meters, sets
+  purchasePrice   Decimal           @db.Decimal(10, 2)
+  sellingPrice    Decimal           @db.Decimal(10, 2)
+  physicalStock   Int               @default(0) // Formula: Opening + Receipts + Returns + Adjustments - Issues
+  reservedStock   Int               @default(0)
+  minStockAlert   Int               @default(5)
+  locationBin     String?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  stockLedgers    StockLedger[]
+  poItems         PurchaseOrderItem[]
+  requestItems    MaterialRequestItem[]
+
+  @@index([itemCode])
+  @@index([category])
+}
+
+model StockLedger {
+  id              String               @id @default(uuid())
+  materialId      String
+  material        Material             @relation(fields: [materialId], references: [id], onDelete: Cascade)
+  type            StockTransactionType
+  quantity        Int
+  previousStock   Int
+  newStock        Int
+  referenceId     String?              // e.g. PO number, Job ID, Return ID
+  notes           String?
+  createdAt       DateTime             @default(now())
+
+  @@index([materialId])
+}
+
+model Supplier {
+  id             String          @id @default(uuid())
+  supplierCode   String          @unique // e.g. SUPP-401
+  companyName    String
+  contactPerson  String
+  email          String
+  phone          String
+  address        String
+  city           String
+  taxNumber      String?
+  paymentTerms   String?         // e.g. Net 30, COD
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  purchaseOrders PurchaseOrder[]
+
+  @@index([supplierCode])
+}
+
+model PurchaseOrder {
+  id             String          @id @default(uuid())
+  poNumber       String          @unique // e.g. PO-9001
+  supplierId     String
+  supplier       Supplier        @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  status         String          @default("DRAFT") // DRAFT, ORDERED, RECEIVED, CANCELLED
+  totalAmount    Decimal         @db.Decimal(10, 2)
+  orderDate      DateTime        @default(now())
+  deliveryDate   DateTime?
+  notes          String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  items          PurchaseOrderItem[]
+  goodsReceipts  GoodsReceipt[]
+
+  @@index([poNumber])
+  @@index([supplierId])
+}
+
+model PurchaseOrderItem {
+  id              String        @id @default(uuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  materialId      String
+  material        Material      @relation(fields: [materialId], references: [id], onDelete: Cascade)
+  quantityOrdered Int
+  unitPrice       Decimal       @db.Decimal(10, 2)
+  totalPrice      Decimal       @db.Decimal(10, 2)
+
+  @@index([purchaseOrderId])
+}
+
+model GoodsReceipt {
+  id              String        @id @default(uuid())
+  grnNumber       String        @unique // e.g. GRN-3001
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  receivedDate    DateTime      @default(now())
+  receivedBy      String
+  remarks         String?
+  createdAt       DateTime      @default(now())
+
+  @@index([grnNumber])
+}
+
+model MaterialRequest {
+  id            String                @id @default(uuid())
+  requestNumber String                @unique // e.g. MR-2001
+  jobId         String
+  job           Job                   @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  plumberId     String
+  plumber       Plumber               @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  status        MaterialRequestStatus @default(PENDING)
+  reviewedById  String?
+  reviewedBy    User?                 @relation("ReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  remarks       String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  items         MaterialRequestItem[]
+
+  @@index([requestNumber])
+  @@index([status])
+}
+
+model MaterialRequestItem {
+  id         String          @id @default(uuid())
+  requestId  String
+  request    MaterialRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  materialId String
+  material   Material        @relation(fields: [materialId], references: [id], onDelete: Cascade)
+  quantity   Int
+
+  @@index([requestId])
+}
+
+// -------------------------------------------------------------
+// INVOICES, PAYMENTS & EXPENSES
+// -------------------------------------------------------------
+model Invoice {
+  id             String        @id @default(uuid())
+  invoiceNumber  String        @unique // e.g. INV-2026-101
+  customerId     String
+  customer       Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  bookingId      String?
+  booking        Booking?      @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  status         InvoiceStatus @default(ISSUED)
+  issueDate      DateTime      @default(now())
+  dueDate        DateTime
+  subTotal       Decimal       @db.Decimal(10, 2)
+  taxAmount      Decimal       @db.Decimal(10, 2)
+  discount       Decimal       @default(0.00) @db.Decimal(10, 2)
+  totalAmount    Decimal       @db.Decimal(10, 2)
+  paidAmount     Decimal       @default(0.00) @db.Decimal(10, 2)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  items          InvoiceItem[]
+  payments       Payment[]
+
+  @@index([invoiceNumber])
+  @@index([status])
+}
+
+model InvoiceItem {
+  id          String   @id @default(uuid())
+  invoiceId   String
+  invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  description String
+  quantity    Int      @default(1)
+  unitPrice   Decimal  @db.Decimal(10, 2)
+  totalPrice  Decimal  @db.Decimal(10, 2)
+
+  @@index([invoiceId])
+}
+
+model Payment {
+  id            String        @id @default(uuid())
+  paymentNumber String        @unique // e.g. PAY-4001
+  customerId    String
+  customer      Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  invoiceId     String?
+  invoice       Invoice?      @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  bookingId     String?
+  booking       Booking?      @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  amount        Decimal       @db.Decimal(10, 2)
+  method        PaymentMethod @default(UPI)
+  status        PaymentStatus @default(PAID)
+  transactionRef String?
+  paymentDate   DateTime      @default(now())
+  createdAt     DateTime      @default(now())
+
+  refunds       Refund[]
+
+  @@index([paymentNumber])
+  @@index([status])
+}
+
+model Refund {
+  id           String        @id @default(uuid())
+  refundNumber String        @unique
+  paymentId    String
+  payment      Payment       @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  amount       Decimal       @db.Decimal(10, 2)
+  reason       String
+  status       String        @default("PROCESSED")
+  refundDate   DateTime      @default(now())
+
+  @@index([refundNumber])
+}
+
+model Expense {
+  id          String   @id @default(uuid())
+  expenseCode String   @unique
+  category    String   // Fuel, Tool maintenance, Van repair, Office
+  amount      Decimal  @db.Decimal(10, 2)
+  description String
+  expenseDate DateTime @default(now())
+  receiptUrl  String?
+  approvedBy  String?
+  createdAt   DateTime @default(now())
+
+  @@index([expenseCode])
+}
+
+// -------------------------------------------------------------
+// INSPECTIONS, COMPLAINTS & WARRANTY/AMC
+// -------------------------------------------------------------
+model Inspection {
+  id               String           @id @default(uuid())
+  inspectionNumber String           @unique // e.g. INSP-7001
+  jobId            String
+  job              Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  supervisorId     String
+  supervisor       Supervisor       @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  status           InspectionStatus @default(PENDING)
+  scorePercent     Int              @default(100)
+  findings         String?
+  photos           String[]
+  inspectionDate   DateTime         @default(now())
+  createdAt        DateTime         @default(now())
+
+  @@index([inspectionNumber])
+}
+
+model Complaint {
+  id              String          @id @default(uuid())
+  complaintNumber String          @unique // e.g. CMP-8001
+  customerId      String
+  customer        Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  plumberId       String?
+  plumber         Plumber?        @relation(fields: [plumberId], references: [id], onDelete: SetNull)
+  subject         String
+  description     String
+  priority        PriorityLevel   @default(MEDIUM)
+  status          ComplaintStatus @default(OPEN)
+  resolutionNotes String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  @@index([complaintNumber])
+  @@index([status])
+}
+
+model WarrantyAMC {
+  id             String    @id @default(uuid())
+  contractNumber String    @unique // e.g. AMC-1001
+  customerId     String
+  customer       Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  type           String    // WARRANTY or AMC
+  planName       String    // Gold Annual Plumbing AMC, Tap Warranty
+  startDate      DateTime
+  endDate        DateTime
+  coverageTerms  String
+  cost           Decimal   @db.Decimal(10, 2)
+  isActive       Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+
+  @@index([contractNumber])
+}
+
+// -------------------------------------------------------------
+// ATTENDANCE & LEAVES
+// -------------------------------------------------------------
+model Attendance {
+  id         String     @id @default(uuid())
+  plumberId  String
+  plumber    Plumber    @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  date       DateTime   @db.Date
+  checkIn    DateTime?
+  checkOut   DateTime?
+  status     String     @default("PRESENT") // PRESENT, ABSENT, HALF_DAY, LEAVE
+  createdAt  DateTime   @default(now())
+
+  @@unique([plumberId, date])
+  @@index([plumberId])
+}
+
+// -------------------------------------------------------------
+// AUDIT LOGS, NOTIFICATIONS & SETTINGS
+// -------------------------------------------------------------
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String   // CREATE_BOOKING, APPROVE_PLUMBER, LOGIN_SUCCESS
+  entity    String   // Customer, Plumber, Invoice
+  entityId  String?
+  details   Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([entity, entityId])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  recipient String   // User ID or Role
+  title     String
+  message   String
+  type      String   // INFO, WARNING, SUCCESS, ALERT
+  isRead    Boolean  @default(false)
+  linkUrl   String?
+  createdAt DateTime @default(now())
+
+  @@index([recipient, isRead])
+}
+
+// -------------------------------------------------------------
+// PLUMBER EARNINGS & DAILY PAYOUTS
+// -------------------------------------------------------------
+model PlumberEarning {
+  id              String         @id @default(uuid())
+  plumberId       String
+  plumber         Plumber        @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  jobId           String         @unique
+  job             Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  agreedAmount    Decimal        @default(2000.00) @db.Decimal(10, 2)
+  grossAmount     Decimal        @db.Decimal(10, 2)
+  commissionDeducted Decimal     @default(0.00) @db.Decimal(10, 2)
+  adjustmentAmount Decimal       @default(0.00) @db.Decimal(10, 2) // Deductions or penalties applied by Admin
+  netAmount       Decimal        @db.Decimal(10, 2)
+  firstMilestonePercent Int      @default(50)
+  secondMilestonePercent Int     @default(50)
+  status          String         @default("PENDING_VERIFICATION") // NOT_ELIGIBLE, PENDING_VERIFICATION, ELIGIBLE, APPROVED, BATCHED, PAID, ON_HOLD, FAILED
+  payoutBatchId   String?
+  payoutBatch     DailyPayoutBatch? @relation(fields: [payoutBatchId], references: [id], onDelete: SetNull)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @default(now()) @updatedAt
+
+  @@index([plumberId])
+  @@index([status])
+}
+
+model JobPaymentMilestone {
+  id               String          @id @default(uuid())
+  jobId            String
+  job              Job             @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  plumberId        String
+  plumber          Plumber         @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  milestoneNumber  Int             // 1 = Job Completion & Inventory Return, 2 = Supervisor Quality PASS
+  title            String          // e.g. "Work Completion & Material Reconciliation", "Supervisor QA Inspection"
+  percentage       Int             @default(50)
+  amount           Decimal         @db.Decimal(10, 2)
+  status           String          @default("NOT_ELIGIBLE") // NOT_ELIGIBLE, PENDING_VERIFICATION, ELIGIBLE, APPROVED, PROCESSING, PAID, ON_HOLD, FAILED, CANCELLED
+  eligibleAt       DateTime?
+  approvedAt       DateTime?
+  paidAt           DateTime?
+  providerTxnRef   String?
+  holdReason       String?
+  notes            String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  @@unique([jobId, milestoneNumber])
+  @@index([plumberId])
+  @@index([status])
+}
+
+model JobEarningAdjustment {
+  id               String          @id @default(uuid())
+  jobId            String
+  job              Job             @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  plumberId        String
+  plumber          Plumber         @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  adjustedById     String
+  adjustedBy       User            @relation("AdjustedBy", fields: [adjustedById], references: [id], onDelete: Restrict)
+  originalAmount   Decimal         @db.Decimal(10, 2)
+  adjustmentAmount Decimal         @db.Decimal(10, 2) // negative for penalty/deduction, positive for incentive
+  adjustedAmount   Decimal         @db.Decimal(10, 2)
+  reason           String
+  createdAt        DateTime        @default(now())
+
+  @@index([jobId])
+  @@index([plumberId])
+}
+
+model SupervisorSalary {
+  id               String          @id @default(uuid())
+  supervisorId     String          @unique
+  supervisor       Supervisor      @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  monthlySalary    Decimal         @db.Decimal(10, 2) // Fixed monthly remuneration (e.g. 25000.00)
+  effectiveDate    DateTime        @default(now())
+  configuredById   String?
+  configuredBy     User?           @relation("SalaryConfiguredBy", fields: [configuredById], references: [id], onDelete: SetNull)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+}
+
+model SupervisorMonthlyPayroll {
+  id               String          @id @default(uuid())
+  payrollNumber    String          @unique // e.g. PAYROLL-SUP-202611-001
+  supervisorId     String
+  supervisor       Supervisor      @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  payrollMonth     String          // Format: YYYY-MM (e.g. 2026-11)
+  baseSalary       Decimal         @db.Decimal(10, 2)
+  workingDays      Int             @default(30)
+  attendanceDays   Int             @default(30)
+  approvedLeaveDays Int            @default(0)
+  bonus            Decimal         @default(0.00) @db.Decimal(10, 2)
+  deductions       Decimal         @default(0.00) @db.Decimal(10, 2)
+  grossSalary      Decimal         @db.Decimal(10, 2)
+  netSalary        Decimal         @db.Decimal(10, 2)
+  status           String          @default("CALCULATED") // DRAFT, CALCULATED, PENDING_APPROVAL, APPROVED, PROCESSING, PAID, FAILED, ON_HOLD
+  approvedById     String?
+  approvedBy       User?           @relation("PayrollApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt       DateTime?
+  paidAt           DateTime?
+  providerTxnRef   String?
+  remarks          String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  items            SupervisorPayrollItem[]
+
+  @@unique([supervisorId, payrollMonth])
+  @@index([supervisorId])
+  @@index([status])
+}
+
+model SupervisorPayrollItem {
+  id               String          @id @default(uuid())
+  payrollId        String
+  payroll          SupervisorMonthlyPayroll @relation(fields: [payrollId], references: [id], onDelete: Cascade)
+  category         String          // BASE, ATTENDANCE_DEDUCTION, BONUS, OVERTIME, TDS_DEDUCTION
+  description      String
+  amount           Decimal         @db.Decimal(10, 2) // positive for credit, negative for debit
+  createdAt        DateTime        @default(now())
+}
+
+model DailyPayoutBatch {
+  id              String           @id @default(uuid())
+  batchNumber     String           @unique // e.g. PAYOUT-20261127-001
+  plumberId       String
+  plumber         Plumber          @relation(fields: [plumberId], references: [id], onDelete: Cascade)
+  totalAmount     Decimal          @db.Decimal(10, 2)
+  status          String           @default("PROCESSING") // PENDING, PROCESSING, COMPLETED, FAILED
+  providerTxnRef  String?
+  bankAccountMask String?          // e.g. HDFC Bank ****5421 or UPI ID
+  processedAt     DateTime?
+  failureReason   String?
+  createdAt       DateTime         @default(now())
+
+  earnings        PlumberEarning[]
+
+  @@index([batchNumber])
+  @@index([plumberId])
+}
+
+model SystemSetting {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  value     String
+  category  String   // GENERAL, TAX, PRICING, NOTIFICATION
+  updatedAt DateTime @updatedAt
+}
+
+model SiteVisitReview {
+  id               String          @id @default(uuid())
+  visitNumber      String          @unique // e.g. SITE-VISIT-2026-001
+  addressId        String
+  address          CustomerAddress @relation(fields: [addressId], references: [id], onDelete: Cascade)
+  supervisorId     String
+  supervisor       Supervisor      @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  jobId            String?
+  job              Job?            @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  visitPurpose     String          // QA_AUDIT, REWORK_INSPECTION, ESCALATION, PERIODIC_AMC
+  currentCondition String
+  observations     String
+  isRepeatProblem  Boolean         @default(false)
+  checklistResults Json?           // Array of 10 QA checklist questions & pass/fail
+  photos           String[]
+  result           String          // PASS, FAIL, REWORK_MANDATED, FOLLOWUP_REQUIRED
+  remarks          String?
+  visitDate        DateTime        @default(now())
+  createdAt        DateTime        @default(now())
+
+  @@index([addressId])
+  @@index([supervisorId])
+  @@index([result])
+}
+
+model SupervisorAttendance {
+  id           String     @id @default(uuid())
+  supervisorId String
+  supervisor   Supervisor @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  date         DateTime   @db.Date
+  checkIn      DateTime?
+  checkOut     DateTime?
+  status       String     @default("PRESENT") // PRESENT, ABSENT, HALF_DAY, ON_LEAVE
+  latitude     Float?
+  longitude    Float?
+  createdAt    DateTime   @default(now())
+
+  @@unique([supervisorId, date])
+  @@index([supervisorId])
+}
+
