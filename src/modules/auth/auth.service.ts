@@ -43,6 +43,62 @@ export class AuthService implements OnModuleInit {
         });
         this.logger.log('Default Super Admin seeded: admin@plumbing.com');
       }
+
+      if ((await this.prisma.plumber.count()) === 0) {
+        const plumberPwd = await argon2.hash('Plumber@123');
+        await this.prisma.plumber.createMany({
+          data: [
+            {
+              plumberId: 'PLMB-3001',
+              fullName: 'Marcus Thorne',
+              phone: '+1-555-0211',
+              email: 'marcus.plumber@plumbing.com',
+              passwordHash: plumberPwd,
+              experienceYears: 8,
+              skills: ['Master Pipe Fitting', 'Emergency Leak Sealing'],
+              serviceAreas: ['Viman Nagar', 'Kalyani Nagar'],
+              availability: PlumberAvailability.AVAILABLE,
+              verificationStatus: VerificationStatus.VERIFIED,
+              hourlyRate: 65,
+              rating: 4.95,
+              currentLatitude: 18.5682,
+              currentLongitude: 73.9145,
+              locationUpdatedAt: new Date(),
+            },
+            {
+              plumberId: 'PLMB-3005',
+              fullName: 'Pramila Malusare',
+              phone: '8624847832',
+              email: 'pramila@aquapro.in',
+              passwordHash: plumberPwd,
+              experienceYears: 5,
+              skills: ['Tap & Mixer Repair', 'Pipe Fitting', 'Bathroom Leakage'],
+              serviceAreas: ['Viman Nagar', 'Karve Nagar'],
+              availability: PlumberAvailability.AVAILABLE,
+              verificationStatus: VerificationStatus.VERIFIED,
+              hourlyRate: 50,
+              rating: 4.9,
+              currentLatitude: 18.5679,
+              currentLongitude: 73.9143,
+              locationUpdatedAt: new Date(),
+            },
+          ],
+          skipDuplicates: true,
+        });
+        this.logger.log('Default Plumbers seeded.');
+      }
+
+      if ((await this.prisma.material.count()) === 0) {
+        await this.prisma.material.createMany({
+          data: [
+            { itemCode: 'VALVE-BR-01', name: '1/2 inch Brass Ball Valve (Heavy Duty)', category: 'Valves & Fittings', unit: 'pcs', purchasePrice: 120, sellingPrice: 220, physicalStock: 85, reservedStock: 0, minStockAlert: 15, locationBin: 'Shelf A-4' },
+            { itemCode: 'PIPE-CPVC-02', name: '3/4 inch CPVC Pressure Pipe (3m Length)', category: 'Pipes', unit: 'pcs', purchasePrice: 180, sellingPrice: 300, physicalStock: 24, reservedStock: 0, minStockAlert: 10, locationBin: 'Rack P-1' },
+            { itemCode: 'TAP-CHR-03', name: 'Branded Brass Bib Cock / Wall Tap (Chrome)', category: 'Taps & Faucets', unit: 'pcs', purchasePrice: 250, sellingPrice: 450, physicalStock: 40, reservedStock: 0, minStockAlert: 10, locationBin: 'Shelf B-2' },
+          ],
+          skipDuplicates: true,
+        });
+        this.logger.log('Default Materials seeded.');
+      }
     } catch (e: any) {
       this.logger.warn(`Auto-seed check skipped: ${e?.message}`);
     }
