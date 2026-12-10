@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, ForbiddenException, ConflictException, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, OnModuleInit, UnauthorizedException, ForbiddenException, ConflictException, NotFoundException, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
@@ -10,7 +10,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { UserRole, UserStatus, VerificationStatus, PlumberAvailability } from '@prisma/client';
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
   private googleClient: OAuth2Client;
 
@@ -22,6 +22,30 @@ export class AuthService {
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     this.googleClient = new OAuth2Client(clientId);
+  }
+
+  async onModuleInit() {
+    try {
+      const existing = await this.prisma.user.findUnique({ where: { email: 'admin@plumbing.com' } });
+      if (!existing) {
+        const passwordHash = await argon2.hash('Admin@123456');
+        await this.prisma.user.create({
+          data: {
+            email: 'admin@plumbing.com',
+            passwordHash,
+            firstName: 'Chief',
+            lastName: 'Administrator',
+            phone: '+1-555-0100',
+            role: UserRole.SUPER_ADMIN,
+            status: UserStatus.ACTIVE,
+            avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=250',
+          },
+        });
+        this.logger.log('Default Super Admin seeded: admin@plumbing.com');
+      }
+    } catch (e: any) {
+      this.logger.warn(`Auto-seed check skipped: ${e?.message}`);
+    }
   }
 
   async login(loginDto: LoginDto) {
