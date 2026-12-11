@@ -1,17 +1,26 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query } from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { OperationsService } from './operations.service';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { UserRole } from '@prisma/client';
 
 @ApiTags('Operations & Enterprise Hub')
+@ApiBearerAuth('JWT-auth')
 @Controller('operations')
 export class OperationsController {
   constructor(private readonly opsService: OperationsService) {}
 
   @Get('supervisors')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List all supervisors with assigned plumbers' })
   getSupervisors() { return this.opsService.getSupervisors(); }
 
   @Post('supervisors')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Create a new Supervisor account + profile + salary config' })
   createSupervisor(
     @Body() body: {
@@ -29,6 +38,8 @@ export class OperationsController {
   }
 
   @Patch('supervisors/:id/assign-plumbers')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin: Assign plumbers to a supervisor' })
   assignPlumbersToSupervisor(
     @Param('id') id: string,
@@ -38,12 +49,16 @@ export class OperationsController {
   }
 
   @Get('supervisors/:id/dashboard')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor App: Full live dashboard (team, jobs, inspections, complaints, payroll)' })
   getSupervisorDashboard(@Param('id') id: string) {
     return this.opsService.getSupervisorDashboard(id);
   }
 
   @Patch('supervisors/:id/profile')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor App: Update supervisor profile photo, phone, or assigned area' })
   updateSupervisorProfile(
     @Param('id') id: string,
@@ -53,6 +68,8 @@ export class OperationsController {
   }
 
   @Get('supervisors/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Get supervisor details' })
   getSupervisorById(@Param('id') id: string) { return this.opsService.getSupervisorById(id); }
 
@@ -61,12 +78,16 @@ export class OperationsController {
   getCategories() { return this.opsService.getCategories(); }
 
   @Post('categories')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Create new service category' })
   createCategory(@Body() body: { name: string; description?: string; icon?: string; code?: string }) {
     return this.opsService.createCategory(body);
   }
 
   @Put('categories/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Update service category' })
   updateCategory(@Param('id') id: string, @Body() body: any) {
     return this.opsService.updateCategory(id, body);
@@ -77,6 +98,8 @@ export class OperationsController {
   getServices() { return this.opsService.getServices(); }
 
   @Post('services')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Create new plumbing service' })
   createService(@Body() body: {
     name: string;
@@ -93,18 +116,24 @@ export class OperationsController {
   }
 
   @Put('services/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Update existing plumbing service' })
   updateService(@Param('id') id: string, @Body() body: any) {
     return this.opsService.updateService(id, body);
   }
 
   @Patch('services/:id/publish')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Publish or unpublish service to Customer App' })
   togglePublishService(@Param('id') id: string, @Body() body: { isPublished: boolean }) {
     return this.opsService.togglePublishService(id, body.isPublished);
   }
 
   @Post('services/:id/reviews')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: Submit service & plumber rating, comment, and work photo' })
   submitServiceReview(
     @Param('id') id: string,
@@ -125,34 +154,50 @@ export class OperationsController {
   }
 
   @Get('suppliers')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List suppliers & PO history' })
   getSuppliers() { return this.opsService.getSuppliers(); }
 
   @Get('material-requests')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List plumber material requests' })
   getMaterialRequests() { return this.opsService.getMaterialRequests(); }
 
   @Get('invoices')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List customer invoices' })
   getInvoices() { return this.opsService.getInvoices(); }
 
   @Get('payments')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List payments and transaction records' })
   getPayments() { return this.opsService.getPayments(); }
 
   @Get('expenses')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List operational expenses' })
   getExpenses() { return this.opsService.getExpenses(); }
 
   @Get('inspections')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'List QA inspections & audit scores' })
   getInspections() { return this.opsService.getInspections(); }
 
   @Get('complaints')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List customer complaints and resolution state' })
   getComplaints() { return this.opsService.getComplaints(); }
 
   @Patch('complaints/:id/respond')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin: Respond to customer complaint and update resolution status' })
   respondToComplaintPatch(
     @Param('id') id: string,
@@ -162,6 +207,8 @@ export class OperationsController {
   }
 
   @Post('complaints/:id/respond')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin: Respond to customer complaint (POST)' })
   respondToComplaintPost(
     @Param('id') id: string,
@@ -171,10 +218,14 @@ export class OperationsController {
   }
 
   @Get('warranties')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List warranty and AMC contracts' })
   getWarranties() { return this.opsService.getWarranties(); }
 
   @Patch('material-requests/:id/review')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin: Approve & issue or reject technician material requisition' })
   reviewMaterialRequest(
     @Param('id') id: string,
@@ -184,26 +235,38 @@ export class OperationsController {
   }
 
   @Get('attendances')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List workforce daily attendance records' })
   getAttendances() { return this.opsService.getAttendances(); }
 
   @Get('audit-logs')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'List security and administrative audit logs' })
   getAuditLogs() { return this.opsService.getAuditLogs(); }
 
   @Get('settings')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'List system configuration settings' })
   getSettings() { return this.opsService.getSettings(); }
 
   @Get('users')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'List all system users and administrative roles' })
   getUsers() { return this.opsService.getUsers(); }
 
   @Get('payouts')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List technician daily payout batches' })
   getPayouts() { return this.opsService.getPayouts(); }
 
   @Post('supervisors/:id/salary')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Set supervisor monthly remuneration' })
   setSupervisorSalary(
     @Param('id') id: string,
@@ -213,6 +276,8 @@ export class OperationsController {
   }
 
   @Post('supervisors/:id/calculate-payroll')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Calculate supervisor monthly payroll for specified month' })
   calculateSupervisorMonthlyPayroll(
     @Param('id') id: string,
@@ -222,6 +287,8 @@ export class OperationsController {
   }
 
   @Post('payroll/:id/approve')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Approve supervisor payroll' })
   approveSupervisorPayroll(
     @Param('id') id: string,
@@ -231,24 +298,32 @@ export class OperationsController {
   }
 
   @Post('payroll/:id/process-payout')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Process payout disbursement for approved payroll' })
   processSupervisorSalaryPayout(@Param('id') id: string) {
     return this.opsService.processSupervisorSalaryPayout(id);
   }
 
   @Get('payroll')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin: List all supervisor monthly payroll records' })
   getSupervisorPayrolls() {
     return this.opsService.getSupervisorPayrolls();
   }
 
   @Get('payroll/:id/payslip')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Admin / Supervisor: View detailed payslip breakdown' })
   getSupervisorPayslip(@Param('id') id: string) {
     return this.opsService.getSupervisorPayslip(id);
   }
 
   @Get('finance/summary')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Admin Dashboard: Real-time payment, plumber earnings, and supervisor payroll summary' })
   getPaymentAndEarningsSummary() {
     return this.opsService.getPaymentAndEarningsSummary();
@@ -256,18 +331,24 @@ export class OperationsController {
 
 
   @Get('sites/:addressId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor Mobile App: Detailed site profile & lifetime plumbing history' })
   getSiteProfile(@Param('addressId') addressId: string) {
     return this.opsService.getSiteProfile(addressId);
   }
 
   @Post('sites/visit-review')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor Mobile App: Submit physical site visit QA audit & review' })
   submitSiteVisitReview(@Body() body: any) {
     return this.opsService.submitSiteVisitReview(body);
   }
 
   @Post('supervisors/:id/attendance')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor Mobile App: Record daily check-in / check-out with GPS' })
   recordSupervisorAttendance(
     @Param('id') id: string,
@@ -277,24 +358,32 @@ export class OperationsController {
   }
 
   @Get('supervisors/:id/attendance')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
   @ApiOperation({ summary: 'Supervisor Mobile App: Get attendance history logs' })
   getSupervisorAttendanceHistory(@Param('id') id: string) {
     return this.opsService.getSupervisorAttendanceHistory(id);
   }
 
   @Get('notifications')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR, UserRole.PLUMBER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Get real in-app notifications for a recipient' })
   getNotifications(@Query('recipient') recipient?: string) {
     return this.opsService.getNotifications(recipient || 'CUSTOMER');
   }
 
   @Patch('notifications/:id/read')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR, UserRole.PLUMBER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Mark a single notification as read' })
   markNotificationRead(@Param('id') id: string) {
     return this.opsService.markNotificationRead(id);
   }
 
   @Patch('notifications/read-all')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR, UserRole.PLUMBER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Mark all notifications for a recipient as read' })
   markAllNotificationsRead(@Body() body: { recipient: string }) {
     return this.opsService.markAllNotificationsRead(body.recipient || 'CUSTOMER');

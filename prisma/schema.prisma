@@ -1091,3 +1091,19 @@ model SupervisorAttendance {
   @@index([supervisorId])
 }
 
+model OtpVerification {
+  id         String    @id @default(uuid())
+  target     String    @unique
+  channel    String
+  otpHash    String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  lastSentAt DateTime  @default(now())
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([target])
+  @@index([expiresAt])
+}
+

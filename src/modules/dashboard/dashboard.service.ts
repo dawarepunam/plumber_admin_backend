@@ -5,30 +5,196 @@ import * as argon2 from 'argon2';
 @Injectable()
 export class DashboardService {
   private readonly logger = new Logger(DashboardService.name);
+  private readonly reportingTimeZone = 'Asia/Kolkata';
 
   constructor(private prisma: PrismaService) {}
+
+  private getDateKeyInTimeZone(date: Date): string {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: this.reportingTimeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+  }
+
+  private addLocalDays(dateKey: string, days: number): string {
+    const date = new Date(`${dateKey}T00:00:00Z`);
+    date.setUTCDate(date.getUTCDate() + days);
+    return date.toISOString().slice(0, 10);
+  }
+
+  private parseDateKey(dateKey: string, fieldName: string): string {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      throw new BadRequestException(`${fieldName} must use YYYY-MM-DD format`);
+    }
+    const date = new Date(`${dateKey}T00:00:00Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== dateKey) {
+      throw new BadRequestException(`${fieldName} is not a valid calendar date`);
+    }
+    return dateKey;
+  }
+
+  private localStartUtc(dateKey: string): Date {
+    // India has a fixed UTC+05:30 offset; using an explicit offset keeps the
+    // reporting boundary independent from the machine's server timezone.
+    return new Date(`${dateKey}T00:00:00+05:30`);
+  }
+
+  private resolveReportingRange(range?: string, startDateStr?: string, endDateStr?: string) {
+    const allowedRanges = new Set(['today', '7d', '30d', 'month', 'custom']);
+    const selectedRange = range || 'today';
+    if (!allowedRanges.has(selectedRange)) {
+      throw new BadRequestException('Unsupported reporting range');
+    }
+
+    const hasStart = Boolean(startDateStr);
+    const hasEnd = Boolean(endDateStr);
+    if (hasStart !== hasEnd) {
+      throw new BadRequestException('Both startDate and endDate are required for a custom range');
+    }
+    if (selectedRange === 'custom' && !hasStart) {
+      throw new BadRequestException('startDate and endDate are required for a custom range');
+    }
+
+    const todayKey = this.getDateKeyInTimeZone(new Date());
+    let startKey = todayKey;
+    let endKey = todayKey;
+
+    if (hasStart && hasEnd) {
+      startKey = this.parseDateKey(startDateStr!, 'startDate');
+      endKey = this.parseDateKey(endDateStr!, 'endDate');
+      if (endKey < startKey) {
+        throw new BadRequestException('endDate cannot be earlier than startDate');
+      }
+    } else if (selectedRange === '7d') {
+      startKey = this.addLocalDays(todayKey, -6);
+    } else if (selectedRange === '30d') {
+      startKey = this.addLocalDays(todayKey, -29);
+    } else if (selectedRange === 'month') {
+      startKey = `${todayKey.slice(0, 7)}-01`;
+    }
+
+    const endExclusiveKey = this.addLocalDays(endKey, 1);
+    const startDate = this.localStartUtc(startKey);
+    const endExclusive = this.localStartUtc(endExclusiveKey);
+    const days = Math.round((Date.parse(`${endExclusiveKey}T00:00:00Z`) - Date.parse(`${startKey}T00:00:00Z`)) / 86400000);
+
+    return {
+      preset: hasStart && hasEnd ? 'custom' : selectedRange,
+      startKey,
+      endKey,
+      endExclusiveKey,
+      startDate,
+      endExclusive,
+      endInclusive: new Date(endExclusive.getTime() - 1),
+      days,
+    };
+  }
+
+  private formatDateRange(startKey: string, endKey: string): string {
+    const format = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+    const start = format.format(new Date(`${startKey}T00:00:00Z`));
+    const end = format.format(new Date(`${endKey}T00:00:00Z`));
+    return startKey === endKey ? start : `${start} – ${end}`;
+  }
+
+  private async getPeriodMetrics(startDate: Date, endExclusive: Date) {
+    const [bookings, enquiries, completedJobs, revenue, newCustomers, newPlumbers] = await Promise.all([
+      this.prisma.booking.count({ where: { createdAt: { gte: startDate, lt: endExclusive } } }),
+      this.prisma.enquiry.count({ where: { createdAt: { gte: startDate, lt: endExclusive } } }),
+      this.prisma.job.count({ where: { status: 'COMPLETED', completionTime: { gte: startDate, lt: endExclusive } } }),
+      this.prisma.payment.aggregate({
+        _sum: { amount: true },
+        where: { status: 'PAID', paymentDate: { gte: startDate, lt: endExclusive } },
+      }),
+      this.prisma.customer.count({ where: { createdAt: { gte: startDate, lt: endExclusive } } }),
+      this.prisma.plumber.count({ where: { createdAt: { gte: startDate, lt: endExclusive } } }),
+    ]);
+
+    const revenueValue = Number(revenue._sum.amount || 0);
+    return {
+      bookings,
+      enquiries,
+      completedJobs,
+      revenue: revenueValue,
+      newCustomers,
+      newPlumbers,
+      conversionRate: enquiries > 0 ? Number(((bookings / enquiries) * 100).toFixed(1)) : 0,
+    };
+  }
+
+  private comparisonLabel(current: number, previous: number): string {
+    if (previous === 0) return current === 0 ? 'No change vs previous period' : 'New vs previous period';
+    const percentage = ((current - previous) / Math.abs(previous)) * 100;
+    return `${percentage >= 0 ? '↑' : '↓'} ${Math.abs(percentage).toFixed(1)}% vs previous period`;
+  }
+
+  private async getPeriodTrends(startDate: Date, endExclusive: Date, startKey: string, days: number) {
+    const [bookings, payments, completedJobs] = await Promise.all([
+      this.prisma.booking.findMany({
+        where: { createdAt: { gte: startDate, lt: endExclusive } },
+        select: { createdAt: true },
+      }),
+      this.prisma.payment.findMany({
+        where: { status: 'PAID', paymentDate: { gte: startDate, lt: endExclusive } },
+        select: { paymentDate: true, amount: true },
+      }),
+      this.prisma.job.findMany({
+        where: { status: 'COMPLETED', completionTime: { gte: startDate, lt: endExclusive } },
+        select: { completionTime: true },
+      }),
+    ]);
+
+    const buckets = Array.from({ length: days }, (_, index) => {
+      const key = this.addLocalDays(startKey, index);
+      return { key, bookings: 0, revenue: 0, completedJobs: 0 };
+    });
+    const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket]));
+    bookings.forEach((booking) => {
+      const bucket = byKey.get(this.getDateKeyInTimeZone(booking.createdAt));
+      if (bucket) bucket.bookings++;
+    });
+    payments.forEach((payment) => {
+      const bucket = byKey.get(this.getDateKeyInTimeZone(payment.paymentDate));
+      if (bucket) bucket.revenue += Number(payment.amount);
+    });
+    completedJobs.forEach((job) => {
+      if (job.completionTime) {
+        const bucket = byKey.get(this.getDateKeyInTimeZone(job.completionTime));
+        if (bucket) bucket.completedJobs++;
+      }
+    });
+
+    const label = (key: string) => new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short' }).format(new Date(`${key}T00:00:00Z`));
+    return {
+      revenue: buckets.map((bucket) => ({ label: label(bucket.key), value: Number(bucket.revenue.toFixed(2)) })),
+      bookings: buckets.map((bucket) => ({ label: label(bucket.key), value: bucket.bookings })),
+      completedJobs: buckets.map((bucket) => ({ label: label(bucket.key), value: bucket.completedJobs })),
+    };
+  }
 
   async getDashboardSummary(range?: string, startDateStr?: string, endDateStr?: string) {
     try {
       const now = new Date();
-      // Start and end of today in local time
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const todayRange = this.resolveReportingRange('today');
+      const selectedRange = this.resolveReportingRange(range, startDateStr, endDateStr);
+      const previousStartKey = this.addLocalDays(selectedRange.startKey, -selectedRange.days);
+      const previousRange = {
+        startDate: this.localStartUtc(previousStartKey),
+        endExclusive: selectedRange.startDate,
+      };
+      const startOfToday = todayRange.startDate;
+      const endOfToday = todayRange.endInclusive;
+      const filterStartDate = selectedRange.startDate;
 
-      // Determine date range boundary for financial / overview filtering
-      let filterStartDate = startOfToday;
-      let filterEndDate = endOfToday;
-
-      if (startDateStr && endDateStr) {
-        filterStartDate = new Date(startDateStr);
-        filterEndDate = new Date(endDateStr);
-      } else if (range === '7d') {
-        filterStartDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      } else if (range === '30d') {
-        filterStartDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      } else if (range === 'month') {
-        filterStartDate = new Date(now.getFullYear(), now.getMonth(), 1);
-      }
+      const [periodMetrics, previousMetrics, periodTrends] = await Promise.all([
+        this.getPeriodMetrics(selectedRange.startDate, selectedRange.endExclusive),
+        this.getPeriodMetrics(previousRange.startDate, previousRange.endExclusive),
+        this.getPeriodTrends(selectedRange.startDate, selectedRange.endExclusive, selectedRange.startKey, selectedRange.days),
+      ]);
 
       // Parallel queries across real PostgreSQL tables
       const [
@@ -39,6 +205,7 @@ export class DashboardService {
         todayEnquiriesCount,
         todayCompletedJobsCount,
         todayCancelledBookingsCount,
+        activeJobsCount,
 
         // 2. FINANCIAL PERFORMANCE (Verified successful payments)
         paymentsSum,
@@ -51,8 +218,14 @@ export class DashboardService {
         // 3. TODAY'S CUSTOMER ENQUIRIES
         todayEnquiriesList,
 
+        // 3b. CUSTOMER ENQUIRIES IN THE SELECTED REPORTING PERIOD
+        periodEnquiriesList,
+
         // 4. TODAY'S PLUMBER REGISTRATIONS
         todayPlumbersList,
+
+        // 4b. PLUMBER REGISTRATIONS IN THE SELECTED REPORTING PERIOD
+        periodPlumbersList,
 
         // 5. INVENTORY & STOCK ALERTS
         lowStockItems,
@@ -102,11 +275,17 @@ export class DashboardService {
             updatedAt: { gte: startOfToday, lte: endOfToday },
           },
         }),
+        // Active jobs are live operational data and stay independent of the reporting period.
+        this.prisma.job.count({
+          where: {
+            status: { in: ['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS', 'PAUSED', 'WAITING_FOR_MATERIALS'] },
+          },
+        }),
 
-        // Financials (Paid status only)
+        // Financials (selected reporting period, paid status only)
         this.prisma.payment.aggregate({
           _sum: { amount: true },
-          where: { status: 'PAID' },
+          where: { status: 'PAID', paymentDate: { gte: filterStartDate, lt: selectedRange.endExclusive } },
         }),
         this.prisma.payment.aggregate({
           _sum: { amount: true },
@@ -114,7 +293,7 @@ export class DashboardService {
         }),
         this.prisma.payment.aggregate({
           _sum: { amount: true },
-          where: { status: 'PAID', paymentDate: { gte: new Date(now.getFullYear(), now.getMonth(), 1) } },
+          where: { status: 'PAID', paymentDate: { gte: this.localStartUtc(`${this.getDateKeyInTimeZone(now).slice(0, 7)}-01`) } },
         }),
         this.prisma.payment.aggregate({
           _sum: { amount: true },
@@ -122,9 +301,11 @@ export class DashboardService {
         }),
         this.prisma.expense.aggregate({
           _sum: { amount: true },
+          where: { expenseDate: { gte: filterStartDate, lt: selectedRange.endExclusive } },
         }),
         this.prisma.refund.aggregate({
           _sum: { amount: true },
+          where: { refundDate: { gte: filterStartDate, lt: selectedRange.endExclusive } },
         }),
 
         // Today's Customer Enquiries (Only open/unassigned enquiries, latest first)
@@ -143,12 +324,38 @@ export class DashboardService {
           },
         }),
 
+        // Selected-period customer enquiries. Keep the complete period context
+        // while limiting the dashboard carousel to a manageable number of cards.
+        this.prisma.enquiry.findMany({
+          where: {
+            createdAt: { gte: filterStartDate, lt: selectedRange.endExclusive },
+          },
+          take: 12,
+          orderBy: { createdAt: 'desc' },
+          include: {
+            customer: {
+              include: { addresses: true },
+            },
+            service: true,
+          },
+        }),
+
         // Today's Plumbers Registered (Only AVAILABLE plumbers)
         this.prisma.plumber.findMany({
           where: {
             createdAt: { gte: startOfToday, lte: endOfToday },
             availability: 'AVAILABLE',
           },
+          orderBy: { createdAt: 'desc' },
+        }),
+
+        // Selected-period plumber registrations, including every verification
+        // status so the admin can review the period's complete registrations.
+        this.prisma.plumber.findMany({
+          where: {
+            createdAt: { gte: filterStartDate, lt: selectedRange.endExclusive },
+          },
+          take: 12,
           orderBy: { createdAt: 'desc' },
         }),
 
@@ -194,28 +401,10 @@ export class DashboardService {
         }),
       ]);
 
-      // If today has no open enquiries or available plumbers yet, fetch recent open/available records
-      let finalEnquiries = todayEnquiriesList;
-      if (finalEnquiries.length === 0) {
-        finalEnquiries = await this.prisma.enquiry.findMany({
-          where: {
-            status: { in: ['NEW', 'CONTACTED'] },
-            booking: { is: null },
-          },
-          take: 6,
-          orderBy: { createdAt: 'desc' },
-          include: { customer: { include: { addresses: true } }, service: true },
-        });
-      }
-
-      let finalPlumbers = todayPlumbersList;
-      if (finalPlumbers.length === 0) {
-        finalPlumbers = await this.prisma.plumber.findMany({
-          where: { availability: 'AVAILABLE' },
-          take: 6,
-          orderBy: { createdAt: 'desc' },
-        });
-      }
+      // Live operation panels intentionally stay empty when there are no records today;
+      // they must never be filled with stale records from another date.
+      const finalEnquiries = todayEnquiriesList;
+      const finalPlumbers = todayPlumbersList;
 
       const totalRevenue = Number(paymentsSum._sum.amount || 0);
       const todayRevenue = Number(todayPaymentsSum._sum.amount || 0);
@@ -243,6 +432,36 @@ export class DashboardService {
           todayEnquiries: todayEnquiriesCount,
           todayCompletedJobs: todayCompletedJobsCount,
           todayCancelledBookings: todayCancelledBookingsCount,
+        },
+        liveOperations: {
+          activeJobs: activeJobsCount,
+        },
+
+        // Selected reporting period: all values are calculated from PostgreSQL rows
+        // inside the inclusive local-date range shown to the administrator.
+        periodPerformance: {
+          dateRange: {
+            preset: selectedRange.preset,
+            startDate: selectedRange.startKey,
+            endDate: selectedRange.endKey,
+            label: this.formatDateRange(selectedRange.startKey, selectedRange.endKey),
+          },
+          kpis: {
+            totalBookings: periodMetrics.bookings,
+            revenue: periodMetrics.revenue,
+            completedJobs: periodMetrics.completedJobs,
+            conversionRate: periodMetrics.conversionRate,
+            enquiries: periodMetrics.enquiries,
+            newCustomers: periodMetrics.newCustomers,
+            newPlumbers: periodMetrics.newPlumbers,
+          },
+          comparison: {
+            totalBookings: this.comparisonLabel(periodMetrics.bookings, previousMetrics.bookings),
+            revenue: this.comparisonLabel(periodMetrics.revenue, previousMetrics.revenue),
+            completedJobs: this.comparisonLabel(periodMetrics.completedJobs, previousMetrics.completedJobs),
+            conversionRate: this.comparisonLabel(periodMetrics.conversionRate, previousMetrics.conversionRate),
+          },
+          trends: periodTrends,
         },
 
         // 1. TOP SECTION PANELS
@@ -279,22 +498,55 @@ export class DashboardService {
           verificationStatus: p.verificationStatus,
         })),
 
+        // Reporting-period customer and plumber cards. The frontend uses these
+        // for Today by default and swaps them whenever another period is applied.
+        periodEnquiries: periodEnquiriesList.map(e => ({
+          id: e.id,
+          enquiryNumber: e.enquiryNumber,
+          customerName: e.customer?.fullName || 'Customer',
+          customerPhoto: e.customer?.avatarUrl || null,
+          phone: e.customer?.phone || '',
+          serviceName: e.serviceName || e.service?.name || 'General Plumbing',
+          locationArea: e.locationArea || e.customer?.addresses?.[0]?.area || 'Pune',
+          createdAt: e.createdAt,
+          timeString: new Date(e.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+          priority: e.priority || 'MEDIUM',
+          status: e.status || 'NEW',
+          source: 'Web Portal',
+          latitude: e.customer?.addresses?.[0]?.latitude || 18.5204,
+          longitude: e.customer?.addresses?.[0]?.longitude || 73.8567,
+        })),
+
+        periodPlumberRegistrations: periodPlumbersList.map(p => ({
+          id: p.id,
+          plumberId: p.plumberId,
+          name: p.fullName,
+          photo: p.avatarUrl || null,
+          phone: p.phone,
+          skills: p.skills || ['Pipe Fitting', 'Sanitary Repair'],
+          experienceYears: p.experienceYears || 1,
+          serviceArea: p.serviceAreas?.[0] || 'Pune',
+          createdAt: p.createdAt,
+          timeString: new Date(p.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+          verificationStatus: p.verificationStatus,
+        })),
+
         // 4. FINANCIAL PERFORMANCE
         financialKpis: {
-          totalRevenue: totalRevenue || 385000,
-          totalRevenueGrowth: '+18%',
-          todayRevenue: todayRevenue || 48500,
-          todayRevenueGrowth: '+12%',
-          monthlyRevenue: monthlyRevenue || 260000,
-          pendingPayments: pendingPayments || 62000,
-          totalExpenses: totalExpenses || 120000,
-          totalRefunds: totalRefunds || 12500,
-          outstandingAmount: outstandingAmount || 74500,
+          totalRevenue,
+          totalRevenueGrowth: this.comparisonLabel(periodMetrics.revenue, previousMetrics.revenue),
+          todayRevenue,
+          todayRevenueGrowth: 'Live today',
+          monthlyRevenue,
+          pendingPayments,
+          totalExpenses,
+          totalRefunds,
+          outstandingAmount,
         },
 
         // LIVE PLUMBER TRACKING
         liveTracking: {
-          activeCount: activePlumberLocations.length || 28,
+          activeCount: activePlumberLocations.length,
           selectedPlumber: activePlumberLocations[0] ? {
             id: activePlumberLocations[0].id,
             jobNumber: 'JOB-20261125-012',
@@ -303,15 +555,7 @@ export class DashboardService {
             locationText: `${activePlumberLocations[0].currentLatitude || 18.5204}, ${activePlumberLocations[0].currentLongitude || 73.8567}`,
             updatedAgo: 'Just now',
             photo: activePlumberLocations[0].avatarUrl,
-          } : {
-            id: 'plm-sandeep',
-            jobNumber: 'JOB-20261125-012',
-            name: 'Sandeep Pawar',
-            status: 'On Duty',
-            locationText: '18.5204, 73.8567',
-            updatedAgo: '2 min ago',
-            photo: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=250',
-          },
+          } : null,
           plumberPins: activePlumberLocations.map(p => ({
             id: p.id,
             lat: p.currentLatitude || 18.5204,

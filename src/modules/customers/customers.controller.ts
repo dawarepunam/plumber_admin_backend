@@ -1,6 +1,6 @@
 import { Controller, Get, Post, Put, Patch, Param, Body, Query, UseGuards, Req } from '@nestjs/common';
 import { CustomersService } from './customers.service';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -8,17 +8,22 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CreateCustomerAddressDto, UpdateCustomerAddressDto } from './dto/customer-address.dto';
 
 @ApiTags('Customers')
+@ApiBearerAuth('JWT-auth')
 @Controller('customers')
 export class CustomersController {
   constructor(private readonly customersService: CustomersService) { }
 
   @Get()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List all customers with filters, pagination and search' })
   findAll(@Query() query: any) {
     return this.customersService.findAll(query);
   }
 
   @Get('summary-stats')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Get Customer Directory 3 compact statistics' })
   getSummaryStats() {
     return this.customersService.getSummaryStats();
@@ -37,20 +42,24 @@ export class CustomersController {
   }
 
   @Get(':id')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Get complete customer profile and all related modules' })
   findOne(@Param('id') id: string, @Req() req: any) {
     return this.customersService.findOne(id, req.user);
   }
 
   @Post()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'Create new customer' })
   create(@Body() body: any) {
     return this.customersService.create(body);
   }
 
   @Put(':id')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Update customer personal and address details' })
   update(@Param('id') id: string, @Body() body: any, @Req() req: any) {
     return this.customersService.update(id, body, req.user);
@@ -124,36 +133,48 @@ export class CustomersController {
   }
 
   @Get(':id/warranties')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Get all active and past warranties / AMC for customer' })
   getWarranties(@Param('id') id: string) {
     return this.customersService.getCustomerWarranties(id);
   }
 
   @Get(':id/service-history')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: Complete lifetime service history, bookings, invoices, warranties' })
   getLifetimeServiceHistory(@Param('id') id: string, @Query('phone') phone?: string, @Query('email') email?: string) {
     return this.customersService.getLifetimeServiceHistory(id, phone, email);
   }
 
   @Get(':id/complaints')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: List customer complaints and grievance status' })
   getCustomerComplaints(@Param('id') id: string, @Query('phone') phone?: string, @Query('email') email?: string) {
     return this.customersService.getCustomerComplaints(id, phone, email);
   }
 
   @Post(':id/complaints')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: Submit new grievance ticket' })
   createComplaint(@Param('id') id: string, @Body() body: any) {
     return this.customersService.createComplaint(id, body);
   }
 
   @Get(':id/payments')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: List customer payment transactions and gateway receipts' })
   getCustomerPayments(@Param('id') id: string, @Query('phone') phone?: string, @Query('email') email?: string) {
     return this.customersService.getCustomerPayments(id, phone, email);
   }
 
   @Post(':id/payments')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Customer App: Verify and record customer payment transaction' })
   recordCustomerPayment(@Param('id') id: string, @Body() body: any) {
     return this.customersService.recordCustomerPayment(id, body);

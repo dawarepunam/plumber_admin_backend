@@ -1,203 +1,1030 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
+import { AuditLogService } from '../../common/services/audit-log.service';
+import {
+  PlumberAvailability,
+  UserRole,
+  UserStatus,
+  VerificationStatus,
+} from '@prisma/client';
+import {
+  UpdatePlumberAccountStatusDto,
+  UpdatePlumberBlacklistDto,
+  UpdatePlumberNotesDto,
+  UpdatePlumberVerificationDto,
+  VerifyPlumberDocumentDto,
+} from './dto/plumber-admin.dto';
+
+export interface CallerUser {
+  sub?: string;
+  email?: string;
+  role?: string;
+}
 
 @Injectable()
 export class PlumbersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly auditLog?: AuditLogService,
+  ) {}
 
-  async findAll(query: { availability?: string; search?: string }) {
-    const where: any = {};
-    if (query.availability) {
-      where.availability = query.availability;
+  private async resolvePlumber(idOrCode: string) {
+    const plumber = await this.prisma.plumber.findFirst({
+      where: {
+        OR: [{ id: idOrCode }, { plumberId: idOrCode }],
+        deletedAt: null,
+      },
+      include: {
+        user: {
+          select: { id: true, email: true, status: true, role: true, createdAt: true },
+        },
+      },
+    });
+    if (!plumber) {
+      throw new NotFoundException('Plumber not found');
     }
-    if (query.search) {
-      where.OR = [
-        { fullName: { contains: query.search, mode: 'insensitive' } },
-        { plumberId: { contains: query.search, mode: 'insensitive' } },
-        { phone: { contains: query.search } },
-      ];
-    }
+    return plumber;
+  }
 
-    try {
-      return await this.prisma.plumber.findMany({
-        where,
-        include: {
-          documents: true,
-          jobs: {
-            take: 3,
-            orderBy: { updatedAt: 'desc' },
-            include: {
-              booking: { include: { service: { select: { name: true } }, customer: { select: { fullName: true } } } },
-            },
-          },
-          _count: { select: { jobs: true, complaints: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-    } catch {
-      return [
-        {
-          id: 'plmb-1',
-          plumberId: 'PLMB-3001',
-          fullName: 'Marcus Thorne',
-          phone: '+1-555-0211',
-          email: 'marcus.plumber@plumbing.com',
-          skills: ['Master Pipe Fitting', 'Emergency Leak Sealing', 'Gas & Water Line Repair'],
-          serviceAreas: ['Highland Park', 'Downtown Core', 'Westfield'],
-          experienceYears: 8,
-          availability: 'AVAILABLE',
-          verificationStatus: 'VERIFIED',
-          hourlyRate: 65.00,
-          rating: 4.95,
-          avatarUrl: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=250',
-          currentLatitude: 34.0530,
-          currentLongitude: -118.2450,
-          locationUpdatedAt: new Date().toISOString(),
-          createdAt: new Date().toISOString(),
-          _count: { jobs: 42, complaints: 0 },
-        },
-        {
-          id: 'plmb-2',
-          plumberId: 'PLMB-3002',
-          fullName: 'Carlos Santana',
-          phone: '+1-555-0245',
-          email: 'carlos.plumber@plumbing.com',
-          skills: ['Drain Cleaning', 'Appliance Installation', 'Bathroom Remodeling'],
-          serviceAreas: ['North Hills', 'Sunset Valley'],
-          experienceYears: 4,
-          availability: 'ON_JOB',
-          verificationStatus: 'VERIFIED',
-          hourlyRate: 50.00,
-          rating: 4.80,
-          avatarUrl: 'https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?auto=format&fit=crop&q=80&w=250',
-          currentLatitude: 34.0610,
-          currentLongitude: -118.2600,
-          locationUpdatedAt: new Date().toISOString(),
-          createdAt: new Date().toISOString(),
-          _count: { jobs: 19, complaints: 1 },
-        },
-        {
-          id: 'plmb-3',
-          plumberId: 'PLMB-3003',
-          fullName: 'Arjun Verma',
-          phone: '+1-555-0388',
-          email: 'arjun.plumber@plumbing.com',
-          skills: ['Commercial Piping', 'Water Heater Specialist', 'Leak Detection'],
-          serviceAreas: ['Highland Park', 'South Bay'],
-          experienceYears: 6,
-          availability: 'AVAILABLE',
-          verificationStatus: 'PENDING',
-          hourlyRate: 55.00,
-          rating: 4.88,
-          avatarUrl: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?auto=format&fit=crop&q=80&w=250',
-          currentLatitude: 34.0480,
-          currentLongitude: -118.2520,
-          locationUpdatedAt: new Date().toISOString(),
-          createdAt: new Date().toISOString(),
-          _count: { jobs: 3, complaints: 0 },
-        },
-      ];
+  private assertPlumberSelfOrAdmin(plumber: any, caller?: CallerUser) {
+    if (!caller || caller.role !== UserRole.PLUMBER) return;
+    const ownsByUserId = Boolean(plumber.userId && caller.sub && plumber.userId === caller.sub);
+    const ownsByEmail = Boolean(
+      plumber.email &&
+        caller.email &&
+        plumber.email.toLowerCase() === caller.email.toLowerCase(),
+    );
+    if (!ownsByUserId && !ownsByEmail) {
+      throw new ForbiddenException('You can access only your own plumber profile.');
     }
   }
 
-  async findOne(id: string) {
-    try {
-      const plumber = await this.prisma.plumber.findUnique({
-        where: { id },
+  private maskAccountNumber(accountNumber?: string | null): string {
+    const clean = String(accountNumber || '').trim();
+    if (!clean) return '';
+    if (clean.length <= 4) return '****';
+    return `${'*'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+  }
+
+  private parseSlotEndDate(scheduledDate: Date, scheduledSlot?: string | null): Date | null {
+    if (!scheduledDate) return null;
+    const slot = String(scheduledSlot || '').trim();
+    if (!slot || slot.toLowerCase() === 'immediate') return null;
+    // Matches ranges like "10:00 AM - 12:00 PM" or "09:00 AM - 11:00 AM"
+    const timeMatches = slot.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/gi);
+    if (!timeMatches || timeMatches.length === 0) return null;
+    const targetToken = timeMatches[timeMatches.length - 1];
+    const m = targetToken.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+    if (!m) return null;
+    let hours = Number(m[1]);
+    const mins = Number(m[2]);
+    const meridiem = m[3].toUpperCase();
+    if (meridiem === 'PM' && hours < 12) hours += 12;
+    if (meridiem === 'AM' && hours === 12) hours = 0;
+
+    const dt = new Date(scheduledDate);
+    dt.setHours(hours, mins, 59, 999);
+    return dt;
+  }
+
+  async findAll(query: {
+    availability?: string;
+    verificationStatus?: string;
+    accountStatus?: string;
+    serviceArea?: string;
+    skill?: string;
+    search?: string;
+    sortBy?: string;
+    sortOrder?: 'asc' | 'desc';
+    page?: number | string;
+    limit?: number | string;
+    paginated?: string | boolean;
+  }) {
+    const where: any = { deletedAt: null };
+
+    if (query.availability && query.availability !== 'ALL') {
+      where.availability = query.availability as PlumberAvailability;
+    }
+
+    if (query.verificationStatus && query.verificationStatus !== 'ALL') {
+      where.verificationStatus = query.verificationStatus as VerificationStatus;
+    }
+
+    if (query.accountStatus && query.accountStatus !== 'ALL') {
+      if (query.accountStatus === 'BLACKLISTED') {
+        where.isBlacklisted = true;
+      } else if (query.accountStatus === 'SUSPENDED') {
+        where.user = { status: UserStatus.SUSPENDED };
+      } else if (query.accountStatus === 'INACTIVE') {
+        where.user = { status: UserStatus.INACTIVE };
+      } else if (query.accountStatus === 'ACTIVE') {
+        where.isBlacklisted = false;
+        where.OR = [
+          ...(where.OR || []),
+          { user: { status: UserStatus.ACTIVE } },
+          { userId: null },
+        ];
+      }
+    }
+
+    const searchTerm = (query.search || '').trim();
+    if (searchTerm) {
+      const searchOr = [
+        { fullName: { contains: searchTerm, mode: 'insensitive' } },
+        { plumberId: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { skills: { has: searchTerm } },
+        { serviceAreas: { has: searchTerm } },
+      ];
+      if (where.OR) {
+        where.AND = [{ OR: where.OR }, { OR: searchOr }];
+        delete where.OR;
+      } else {
+        where.OR = searchOr;
+      }
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const allowedSortFields = new Set(['createdAt', 'fullName', 'rating', 'experienceYears']);
+    const sortBy = allowedSortFields.has(String(query.sortBy || '')) ? String(query.sortBy) : 'createdAt';
+    const sortOrder: 'asc' | 'desc' = query.sortOrder === 'asc' ? 'asc' : 'desc';
+
+    const ACTIVE_STATUSES = [
+      'ASSIGNED',
+      'EN_ROUTE',
+      'ARRIVED',
+      'IN_PROGRESS',
+      'PAUSED',
+      'WAITING_FOR_MATERIALS',
+    ];
+
+    const [plumbers, jobCountsRaw, activeJobsList] = await Promise.all([
+      this.prisma.plumber.findMany({
+        where,
         include: {
-          documents: true,
+          user: { select: { id: true, status: true, email: true, createdAt: true } },
+          attendances: {
+            where: { date: today },
+            take: 1,
+          },
           jobs: {
-            orderBy: { createdAt: 'desc' },
-            take: 30,
+            take: 10,
+            orderBy: { updatedAt: 'desc' },
             include: {
               booking: {
                 include: {
-                  customer: { include: { addresses: true } },
+                  service: { select: { name: true } },
+                  customer: { select: { fullName: true } },
+                },
+              },
+            },
+          },
+          _count: { select: { jobs: true, complaints: true, documents: true } },
+        },
+        orderBy: { [sortBy]: sortOrder },
+      }),
+      this.prisma.job.groupBy({
+        by: ['plumberId', 'status'],
+        where: { plumberId: { not: null } },
+        _count: { _all: true },
+      }),
+      this.prisma.job.findMany({
+        where: {
+          plumberId: { not: null },
+          status: { in: ACTIVE_STATUSES as any },
+        },
+        orderBy: { updatedAt: 'desc' },
+        include: {
+          booking: {
+            include: {
+              service: { select: { name: true } },
+              customer: { select: { fullName: true } },
+            },
+          },
+        },
+      }),
+    ]);
+
+    const activeJobByPlumber = new Map<string, any>();
+    for (const aj of activeJobsList) {
+      if (aj.plumberId && !activeJobByPlumber.has(aj.plumberId)) {
+        activeJobByPlumber.set(aj.plumberId, aj);
+      }
+    }
+
+    const jobStatsByPlumber = new Map<string, { completed: number; active: number; total: number }>();
+    for (const row of jobCountsRaw) {
+      if (!row.plumberId) continue;
+      const cur = jobStatsByPlumber.get(row.plumberId) || { completed: 0, active: 0, total: 0 };
+      const cnt = row._count._all;
+      cur.total += cnt;
+      if (row.status === 'COMPLETED' || row.status === 'INSPECTED') cur.completed += cnt;
+      if (ACTIVE_STATUSES.includes(row.status)) {
+        cur.active += cnt;
+      }
+      jobStatsByPlumber.set(row.plumberId, cur);
+    }
+
+    let enriched = plumbers.map((p) => {
+      const stats = jobStatsByPlumber.get(p.id) || { completed: 0, active: 0, total: 0 };
+      const todayAtt = p.attendances?.[0] || null;
+      const activeJob = activeJobByPlumber.get(p.id) || null;
+      const hasActiveJob = stats.active > 0 || Boolean(activeJob);
+      return {
+        ...p,
+        hourlyRate: Number(p.hourlyRate || 0),
+        rating: Number(p.rating || 0),
+        accountStatus: p.isBlacklisted ? 'BLACKLISTED' : p.user?.status || 'ACTIVE',
+        todayAttendance: todayAtt,
+        activeJob,
+        hasActiveJob,
+        completedJobsCount: stats.completed,
+        activeJobsCount: stats.active,
+        totalJobsCount: stats.total,
+      };
+    });
+
+    if (query.serviceArea && query.serviceArea !== 'ALL') {
+      const areaLower = query.serviceArea.toLowerCase();
+      enriched = enriched.filter((p) =>
+        (p.serviceAreas || []).some((a) => a.toLowerCase().includes(areaLower)),
+      );
+    }
+
+    if (query.skill && query.skill !== 'ALL') {
+      const skillLower = query.skill.toLowerCase();
+      enriched = enriched.filter((p) =>
+        (p.skills || []).some((s) => s.toLowerCase().includes(skillLower)),
+      );
+    }
+
+    if (query.sortBy === 'completedJobs') {
+      enriched.sort((a, b) =>
+        sortOrder === 'asc'
+          ? a.completedJobsCount - b.completedJobsCount
+          : b.completedJobsCount - a.completedJobsCount,
+      );
+    }
+
+    const wantsPaginated = query.paginated === true || query.paginated === 'true';
+    if (!wantsPaginated) {
+      return enriched;
+    }
+
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 10));
+    const total = enriched.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const startIdx = (page - 1) * limit;
+    const items = enriched.slice(startIdx, startIdx + limit);
+
+    return {
+      items,
+      total,
+      page,
+      limit,
+      totalPages,
+      overview: {
+        totalPlumbers: total,
+        available: enriched.filter((p) => p.availability === 'AVAILABLE' && !p.isBlacklisted).length,
+        onJob: enriched.filter((p) => p.availability === 'ON_JOB').length,
+        offline: enriched.filter((p) => p.availability === 'OFFLINE' || p.availability === 'ON_LEAVE').length,
+        verified: enriched.filter((p) => p.verificationStatus === 'VERIFIED').length,
+        pendingVerification: enriched.filter(
+          (p) => p.verificationStatus === 'PENDING' || p.verificationStatus === 'DOCUMENT_REQUESTED',
+        ).length,
+        suspendedOrBlacklisted: enriched.filter(
+          (p) => p.isBlacklisted || p.accountStatus === 'SUSPENDED' || p.accountStatus === 'BLOCKED',
+        ).length,
+        totalCompletedJobs: enriched.reduce((sum, p) => sum + p.completedJobsCount, 0),
+        totalActiveJobs: enriched.reduce((sum, p) => sum + p.activeJobsCount, 0),
+      },
+    };
+  }
+
+  async getPerformanceMetrics(idOrCode: string, caller?: CallerUser) {
+    const basePlumber = await this.resolvePlumber(idOrCode);
+    this.assertPlumberSelfOrAdmin(basePlumber, caller);
+
+    const [
+      jobs,
+      rejectionLogs,
+      rejectionHistoryNotes,
+      attendances,
+      complaintsCount,
+      earningsRows,
+      paidMilestones,
+      reviewSettings,
+      tipSettings,
+      qaBonusSettings,
+    ] = await Promise.all([
+      this.prisma.job.findMany({
+        where: { plumberId: basePlumber.id },
+        include: {
+          booking: { select: { scheduledDate: true, scheduledSlot: true } },
+          statusHistory: { orderBy: { updatedAt: 'asc' } },
+          inspections: { select: { status: true, scorePercent: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.auditLog.findMany({
+        where: {
+          entity: 'Plumber',
+          entityId: basePlumber.id,
+          action: 'PLUMBER_JOB_REJECTED',
+        },
+        select: { id: true, details: true },
+      }),
+      this.prisma.jobStatusHistory.findMany({
+        where: {
+          notes: { contains: 'rejected work order', mode: 'insensitive' },
+        },
+        select: { jobId: true, notes: true },
+      }),
+      this.prisma.attendance.findMany({
+        where: { plumberId: basePlumber.id },
+        orderBy: { date: 'desc' },
+      }),
+      this.prisma.complaint.count({ where: { plumberId: basePlumber.id } }),
+      this.prisma.plumberEarning.findMany({
+        where: { plumberId: basePlumber.id },
+        select: { jobId: true, netAmount: true, status: true },
+      }),
+      this.prisma.jobPaymentMilestone.findMany({
+        where: { plumberId: basePlumber.id, status: 'PAID' },
+        select: { amount: true },
+      }),
+      this.prisma.systemSetting.findMany({ where: { category: 'SERVICE_REVIEW' } }),
+      this.prisma.systemSetting.findMany({ where: { category: 'PLUMBER_TIP' } }),
+      this.prisma.systemSetting.findMany({ where: { category: 'PLUMBER_QA_BONUS' } }),
+    ]);
+
+    const completedJobs = jobs.filter((j) => j.status === 'COMPLETED' || j.status === 'INSPECTED').length;
+    const activeJobs = jobs.filter((j) =>
+      ['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS', 'PAUSED', 'WAITING_FOR_MATERIALS'].includes(j.status),
+    ).length;
+    const cancelledJobs = jobs.filter((j) => j.status === 'CANCELLED').length;
+
+    const loggedJobIds = new Set<string>(
+      rejectionLogs
+        .map((l) => (l.details as any)?.jobId)
+        .filter((x): x is string => Boolean(x)),
+    );
+    for (const h of rejectionHistoryNotes) {
+      const note = String(h.notes || '');
+      if (
+        note.includes(basePlumber.id) ||
+        note.includes(basePlumber.plumberId) ||
+        (basePlumber.fullName && note.toLowerCase().includes(basePlumber.fullName.toLowerCase()))
+      ) {
+        loggedJobIds.add(h.jobId);
+      }
+    }
+    const rejectedJobs = Math.max(rejectionLogs.length, loggedJobIds.size);
+
+    // On-time arrival calculation strictly from real arrival logs vs scheduledDate/Slot
+    let onTimeMeasuredJobs = 0;
+    let onTimeArrivalsCount = 0;
+    for (const j of jobs) {
+      const arrivedEntry = (j.statusHistory || []).find((h) => h.status === 'ARRIVED');
+      const arrivedAt = arrivedEntry?.updatedAt || j.startTime;
+      if (!arrivedAt || !j.booking?.scheduledDate) continue;
+
+      const arrivedMs = new Date(arrivedAt).getTime();
+      const slotEnd = this.parseSlotEndDate(j.booking.scheduledDate, j.booking.scheduledSlot);
+      if (slotEnd) {
+        onTimeMeasuredJobs += 1;
+        if (arrivedMs <= slotEnd.getTime()) {
+          onTimeArrivalsCount += 1;
+        }
+      } else if (String(j.booking.scheduledSlot || '').toLowerCase() === 'immediate') {
+        onTimeMeasuredJobs += 1;
+        const createdMs = new Date(j.createdAt).getTime();
+        if (arrivedMs - createdMs <= 60 * 60 * 1000) {
+          onTimeArrivalsCount += 1;
+        }
+      }
+    }
+    const onTimeArrivalPercentage =
+      onTimeMeasuredJobs > 0 ? Math.round((onTimeArrivalsCount / onTimeMeasuredJobs) * 100) : null;
+
+    const totalAssignedIncludingRejected = jobs.length + rejectedJobs;
+    const completionPercentage =
+      totalAssignedIncludingRejected > 0
+        ? Math.round((completedJobs / totalAssignedIncludingRejected) * 100)
+        : null;
+
+    let reviewsTotal = 0;
+    let reviewsCount = 0;
+    for (const s of reviewSettings) {
+      try {
+        const rev = JSON.parse(s.value);
+        if (rev && (rev.plumberId === basePlumber.id || rev.plumberId === basePlumber.plumberId)) {
+          const score = Number(rev.plumberRating ?? rev.serviceRating);
+          if (!Number.isNaN(score) && score > 0) {
+            reviewsTotal += score;
+            reviewsCount += 1;
+          }
+        }
+      } catch {}
+    }
+
+    const averageRating =
+      reviewsCount > 0
+        ? Math.round((reviewsTotal / reviewsCount) * 100) / 100
+        : Number(basePlumber.rating || 0);
+
+    let totalTips = 0;
+    for (const t of tipSettings) {
+      try {
+        const parsed = JSON.parse(t.value);
+        if (parsed?.plumberId === basePlumber.id) {
+          totalTips += Number(parsed.amount || 0);
+        }
+      } catch {}
+    }
+
+    let totalQaBonus = 0;
+    for (const qb of qaBonusSettings) {
+      try {
+        const parsed = JSON.parse(qb.value);
+        if (parsed?.plumberId === basePlumber.id) {
+          totalQaBonus += Number(parsed.amount || 0);
+        }
+      } catch {}
+    }
+
+    const milestoneEarnings = paidMilestones.reduce((sum, m) => sum + Number(m.amount || 0), 0);
+    const ledgerEarnings = earningsRows
+      .filter((e) => e.status === 'PAID' || e.status === 'APPROVED' || e.status === 'ELIGIBLE')
+      .reduce((sum, e) => sum + Number(e.netAmount || 0), 0);
+    const baseJobEarnings = Math.max(milestoneEarnings, ledgerEarnings);
+    const totalEarnings = Math.round(baseJobEarnings + totalTips + totalQaBonus);
+
+    const presentDays = attendances.filter((a) => a.status === 'PRESENT').length;
+    const leaveDays = attendances.filter((a) => a.status === 'LEAVE').length;
+    const approvedLeaveDays = attendances.filter((a) => a.status === 'LEAVE_APPROVED').length;
+    const rejectedLeaveDays = attendances.filter((a) => a.status === 'LEAVE_REJECTED').length;
+    const halfDays = attendances.filter((a) => a.status === 'HALF_DAY').length;
+    const absentDays = attendances.filter((a) => a.status === 'ABSENT').length;
+
+    return {
+      plumberId: basePlumber.id,
+      totalAssignedJobs: totalAssignedIncludingRejected,
+      activeJobs,
+      completedJobs,
+      cancelledJobs,
+      rejectedJobs,
+      completionPercentage,
+      onTimeArrivalPercentage,
+      onTimeArrivalsCount,
+      onTimeMeasuredJobs,
+      averageRating,
+      reviewCount: reviewsCount,
+      ratingSource: reviewsCount > 0 ? 'CUSTOMER_REVIEWS' : 'PLUMBER_RATING',
+      totalEarnings,
+      baseJobEarnings: Math.round(baseJobEarnings),
+      totalTips: Math.round(totalTips),
+      totalQaBonus: Math.round(totalQaBonus),
+      complaintCount: complaintsCount,
+      attendanceSummary: {
+        presentDays,
+        leaveDays,
+        approvedLeaveDays,
+        rejectedLeaveDays,
+        halfDays,
+        absentDays,
+        totalLoggedDays: attendances.length,
+      },
+    };
+  }
+
+  async findOne(id: string, caller?: CallerUser) {
+    const basePlumber = await this.resolvePlumber(id);
+    this.assertPlumberSelfOrAdmin(basePlumber, caller);
+
+    const [
+      plumber,
+      bankSetting,
+      docRequestSetting,
+      auditLogs,
+      reviewRows,
+      performance,
+      withdrawalSettings,
+    ] = await Promise.all([
+      this.prisma.plumber.findUnique({
+        where: { id: basePlumber.id },
+        include: {
+          user: { select: { id: true, email: true, status: true, role: true, createdAt: true } },
+          documents: { orderBy: { uploadedAt: 'desc' } },
+          jobs: {
+            orderBy: { createdAt: 'desc' },
+            take: 50,
+            include: {
+              booking: {
+                include: {
+                  customer: { include: { addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] } } },
                   service: true,
                 },
               },
               earning: true,
+              statusHistory: { orderBy: { updatedAt: 'desc' } },
               inspections: { orderBy: { createdAt: 'desc' }, take: 1 },
             },
           },
-          attendances: { orderBy: { date: 'desc' }, take: 7 },
+          attendances: { orderBy: { date: 'desc' }, take: 60 },
           materialRequests: {
             orderBy: { createdAt: 'desc' },
-            take: 25,
+            take: 30,
             include: {
               job: { select: { id: true, jobNumber: true } },
               items: { include: { material: true } },
             },
           },
-          complaints: true,
-          locationHistory: { orderBy: { timestamp: 'desc' }, take: 20 },
-        },
-      });
-      if (!plumber) throw new NotFoundException('Plumber not found');
-      const bankSetting = await this.prisma.systemSetting.findUnique({
-        where: { key: `PLUMBER_BANK_${plumber.id}` },
-      }).catch(() => null);
-      let bankDetails: any = null;
-      if (bankSetting?.value) {
-        try { bankDetails = JSON.parse(bankSetting.value); } catch {}
-      }
-      return { ...plumber, bankDetails };
-    } catch {
-      return {
-        id,
-        plumberId: 'PLMB-3001',
-        fullName: 'Marcus Thorne',
-        phone: '+1-555-0211',
-        alternatePhone: '+1-555-0212',
-        email: 'marcus.plumber@plumbing.com',
-        avatarUrl: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=250',
-        experienceYears: 8,
-        skills: ['Master Pipe Fitting', 'Emergency Leak Sealing', 'Gas & Water Line Repair'],
-        serviceAreas: ['Highland Park', 'Downtown Core', 'Westfield'],
-        availability: 'AVAILABLE',
-        verificationStatus: 'VERIFIED',
-        isBlacklisted: false,
-        hourlyRate: 65.00,
-        rating: 4.95,
-        internalNotes: 'Top certified plumber. Excellent customer communication score.',
-        currentLatitude: 34.0530,
-        currentLongitude: -118.2450,
-        locationUpdatedAt: new Date().toISOString(),
-        documents: [
-          { id: 'doc-1', docType: 'Master Plumber State License', documentUrl: '/docs/license.pdf', verified: true },
-          { id: 'doc-2', docType: 'Govt Photo ID (Driver License)', documentUrl: '/docs/id.pdf', verified: true },
-          { id: 'doc-3', docType: 'Bank Account & Tax Details', documentUrl: '/docs/bank.pdf', verified: true },
-        ],
-        jobs: [
-          {
-            id: 'job-1',
-            jobNumber: 'JOB-8001',
-            status: 'COMPLETED',
-            priority: 'HIGH',
-            createdAt: new Date().toISOString(),
+          complaints: {
+            orderBy: { createdAt: 'desc' },
+            include: {
+              customer: { select: { id: true, customerId: true, fullName: true, phone: true } },
+            },
           },
-        ],
-        earnings: {
-          thisMonth: 3450.00,
-          totalEarned: 28400.00,
-          pendingPayout: 820.00,
+          locationHistory: { orderBy: { timestamp: 'desc' }, take: 50 },
+          earnings: {
+            orderBy: { createdAt: 'desc' },
+            include: { job: { select: { id: true, jobNumber: true, status: true } } },
+          },
+          payoutBatches: { orderBy: { createdAt: 'desc' }, take: 30 },
         },
-        ratings: [
-          { customer: 'Eleanor Vance', score: 5, comment: 'Repaired the burst pipe cleanly and swiftly!', date: 'Yesterday' },
-        ],
-      };
+      }),
+      this.prisma.systemSetting
+        .findUnique({ where: { key: `PLUMBER_BANK_${basePlumber.id}` } })
+        .catch(() => null),
+      this.prisma.systemSetting
+        .findUnique({ where: { key: `PLUMBER_DOC_REQUEST_${basePlumber.id}` } })
+        .catch(() => null),
+      this.prisma.auditLog.findMany({
+        where: { entity: 'Plumber', entityId: basePlumber.id },
+        include: {
+          user: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+      }),
+      this.prisma.systemSetting
+        .findMany({ where: { category: 'SERVICE_REVIEW' }, orderBy: { updatedAt: 'desc' } })
+        .catch(() => []),
+      this.getPerformanceMetrics(basePlumber.id, caller),
+      this.prisma.systemSetting
+        .findMany({ where: { category: 'PLUMBER_WITHDRAWAL' }, orderBy: { updatedAt: 'desc' } })
+        .catch(() => []),
+    ]);
+
+    if (!plumber) throw new NotFoundException('Plumber not found');
+
+    let rawBank: any = null;
+    if (bankSetting?.value) {
+      try {
+        rawBank = JSON.parse(bankSetting.value);
+      } catch {}
     }
+
+    const isOwnerPlumber = caller?.role === UserRole.PLUMBER;
+    const bankDetails = rawBank
+      ? {
+          accountHolder: rawBank.accountHolder || plumber.fullName,
+          accountNumber: isOwnerPlumber
+            ? rawBank.accountNumber || ''
+            : this.maskAccountNumber(rawBank.accountNumber),
+          maskedAccountNumber: this.maskAccountNumber(rawBank.accountNumber),
+          hasAccountNumber: Boolean(rawBank.accountNumber),
+          ifscCode: rawBank.ifscCode || '',
+          upiId: rawBank.upiId || '',
+          updatedAt: rawBank.updatedAt || null,
+        }
+      : null;
+
+    // Mask raw document URLs in default Admin view unless explicitly requested via authorized /sensitive-info endpoint
+    const documents = (plumber.documents || []).map((doc) => ({
+      id: doc.id,
+      docType: doc.docType,
+      verified: doc.verified,
+      uploadedAt: doc.uploadedAt,
+      hasDocument: Boolean(doc.documentUrl),
+      documentUrl: isOwnerPlumber ? doc.documentUrl : undefined,
+    }));
+
+    let documentRequest: any = null;
+    if (docRequestSetting?.value) {
+      try {
+        documentRequest = JSON.parse(docRequestSetting.value);
+      } catch {}
+    }
+
+    const reviews = reviewRows
+      .map((r) => {
+        try {
+          return JSON.parse(r.value);
+        } catch {
+          return null;
+        }
+      })
+      .filter((rev: any) => rev && (rev.plumberId === plumber.id || rev.plumberId === plumber.plumberId));
+
+    const withdrawals = withdrawalSettings
+      .map((w) => {
+        try {
+          return JSON.parse(w.value);
+        } catch {
+          return null;
+        }
+      })
+      .filter((w: any) => w && w.plumberId === plumber.id);
+
+    return {
+      ...plumber,
+      hourlyRate: Number(plumber.hourlyRate || 0),
+      rating: Number(plumber.rating || 0),
+      accountStatus: plumber.isBlacklisted ? 'BLACKLISTED' : plumber.user?.status || 'ACTIVE',
+      documents,
+      bankDetails,
+      documentRequest,
+      verificationHistory: auditLogs,
+      reviews,
+      withdrawals,
+      performance,
+    };
   }
 
-  async updateStatus(id: string, status: string) {
-    try {
-      return await this.prisma.plumber.update({
-        where: { id },
-        data: { verificationStatus: status as any },
-      });
-    } catch {
-      return { success: true, status };
+  async getDocuments(id: string, caller?: CallerUser) {
+    const plumber = await this.resolvePlumber(id);
+    this.assertPlumberSelfOrAdmin(plumber, caller);
+    const isOwner = caller?.role === UserRole.PLUMBER;
+
+    const [docs, docReq, logs] = await Promise.all([
+      this.prisma.plumberDocument.findMany({
+        where: { plumberId: plumber.id },
+        orderBy: { uploadedAt: 'desc' },
+      }),
+      this.prisma.systemSetting
+        .findUnique({ where: { key: `PLUMBER_DOC_REQUEST_${plumber.id}` } })
+        .catch(() => null),
+      this.prisma.auditLog.findMany({
+        where: {
+          entity: 'Plumber',
+          entityId: plumber.id,
+          action: {
+            in: [
+              'PLUMBER_VERIFICATION_VERIFIED',
+              'PLUMBER_VERIFICATION_REJECTED',
+              'PLUMBER_VERIFICATION_DOCUMENT_REQUESTED',
+              'PLUMBER_VERIFICATION_PENDING',
+              'PLUMBER_DOCUMENT_VERIFIED',
+              'PLUMBER_DOCUMENT_UNVERIFIED',
+            ],
+          },
+        },
+        include: { user: { select: { firstName: true, lastName: true, role: true } } },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    let documentRequest: any = null;
+    if (docReq?.value) {
+      try {
+        documentRequest = JSON.parse(docReq.value);
+      } catch {}
     }
+
+    return {
+      plumberId: plumber.id,
+      verificationStatus: plumber.verificationStatus,
+      documents: docs.map((d) => ({
+        id: d.id,
+        docType: d.docType,
+        verified: d.verified,
+        uploadedAt: d.uploadedAt,
+        hasDocument: Boolean(d.documentUrl),
+        documentUrl: isOwner ? d.documentUrl : undefined,
+      })),
+      documentRequest,
+      history: logs,
+    };
+  }
+
+  async getSensitiveInfo(id: string, adminUserId?: string) {
+    const plumber = await this.resolvePlumber(id);
+    const [docs, bankSetting] = await Promise.all([
+      this.prisma.plumberDocument.findMany({
+        where: { plumberId: plumber.id },
+        orderBy: { uploadedAt: 'desc' },
+      }),
+      this.prisma.systemSetting
+        .findUnique({ where: { key: `PLUMBER_BANK_${plumber.id}` } })
+        .catch(() => null),
+    ]);
+
+    let bankDetails: any = null;
+    if (bankSetting?.value) {
+      try {
+        bankDetails = JSON.parse(bankSetting.value);
+      } catch {}
+    }
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: 'PLUMBER_SENSITIVE_INFO_ACCESSED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: { plumberCode: plumber.plumberId, documentsCount: docs.length, hasBankDetails: Boolean(bankDetails) },
+    });
+
+    return {
+      plumberId: plumber.id,
+      documents: docs,
+      bankDetails,
+    };
+  }
+
+  async getAuthorizedLocation(id: string, adminUserId?: string) {
+    const plumber = await this.resolvePlumber(id);
+    const history = await this.prisma.locationHistory.findMany({
+      where: { plumberId: plumber.id },
+      orderBy: { timestamp: 'desc' },
+      take: 50,
+      include: { job: { select: { id: true, jobNumber: true, status: true } } },
+    });
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: 'PLUMBER_LOCATION_VIEWED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: {
+        plumberCode: plumber.plumberId,
+        hasCoordinates: Boolean(plumber.currentLatitude && plumber.currentLongitude),
+      },
+    });
+
+    return {
+      plumberId: plumber.id,
+      fullName: plumber.fullName,
+      currentLatitude: plumber.currentLatitude,
+      currentLongitude: plumber.currentLongitude,
+      locationUpdatedAt: plumber.locationUpdatedAt,
+      history,
+    };
+  }
+
+  async updateStatus(
+    id: string,
+    dto: UpdatePlumberVerificationDto | string,
+    adminUserId?: string,
+  ) {
+    const plumber = await this.resolvePlumber(id);
+    const payload: UpdatePlumberVerificationDto =
+      typeof dto === 'string'
+        ? { status: dto as VerificationStatus }
+        : dto;
+
+    const updated = await this.prisma.plumber.update({
+      where: { id: plumber.id },
+      data: { verificationStatus: payload.status },
+    });
+
+    // If newly verified and linked user was pending verification, activate user account
+    if (
+      payload.status === VerificationStatus.VERIFIED &&
+      plumber.userId &&
+      plumber.user?.status === UserStatus.PENDING_VERIFICATION
+    ) {
+      await this.prisma.user.update({
+        where: { id: plumber.userId },
+        data: { status: UserStatus.ACTIVE },
+      });
+    }
+
+    if (payload.status === VerificationStatus.DOCUMENT_REQUESTED) {
+      await this.prisma.systemSetting.upsert({
+        where: { key: `PLUMBER_DOC_REQUEST_${plumber.id}` },
+        create: {
+          key: `PLUMBER_DOC_REQUEST_${plumber.id}`,
+          category: 'PLUMBER_DOC_REQUEST',
+          value: JSON.stringify({
+            requestedDocuments: payload.requestedDocuments || ['Government Photo ID', 'Plumbing Certificate'],
+            reason: payload.reason || 'Please upload clear KYC verification documents.',
+            requestedAt: new Date().toISOString(),
+            requestedById: adminUserId || null,
+          }),
+        },
+        update: {
+          value: JSON.stringify({
+            requestedDocuments: payload.requestedDocuments || ['Government Photo ID', 'Plumbing Certificate'],
+            reason: payload.reason || 'Please upload clear KYC verification documents.',
+            requestedAt: new Date().toISOString(),
+            requestedById: adminUserId || null,
+          }),
+        },
+      });
+    }
+
+    await this.prisma.notification.create({
+      data: {
+        recipient: plumber.id,
+        title: `Verification Status: ${payload.status}`,
+        message:
+          payload.reason ||
+          (payload.status === 'VERIFIED'
+            ? 'Your AquaPro technician verification has been approved.'
+            : payload.status === 'DOCUMENT_REQUESTED'
+              ? `Additional KYC documents requested: ${(payload.requestedDocuments || []).join(', ') || 'ID / License'}.`
+              : `Your verification status was updated to ${payload.status}.`),
+        type: payload.status === 'VERIFIED' ? 'SUCCESS' : 'ALERT',
+        linkUrl: '/profile',
+      },
+    }).catch(() => {});
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: `PLUMBER_VERIFICATION_${payload.status}`,
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: {
+        plumberCode: plumber.plumberId,
+        previousStatus: plumber.verificationStatus,
+        newStatus: payload.status,
+        reason: payload.reason || null,
+        requestedDocuments: payload.requestedDocuments || null,
+      },
+    });
+
+    return updated;
+  }
+
+  async verifyDocument(
+    plumberId: string,
+    docId: string,
+    dto: VerifyPlumberDocumentDto,
+    adminUserId?: string,
+  ) {
+    const plumber = await this.resolvePlumber(plumberId);
+    const doc = await this.prisma.plumberDocument.findFirst({
+      where: { id: docId, plumberId: plumber.id },
+    });
+    if (!doc) throw new NotFoundException('Plumber document not found');
+
+    const updated = await this.prisma.plumberDocument.update({
+      where: { id: doc.id },
+      data: { verified: Boolean(dto.verified) },
+    });
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: dto.verified ? 'PLUMBER_DOCUMENT_VERIFIED' : 'PLUMBER_DOCUMENT_UNVERIFIED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: {
+        documentId: doc.id,
+        docType: doc.docType,
+        verified: Boolean(dto.verified),
+        remarks: dto.remarks || null,
+      },
+    });
+
+    return updated;
+  }
+
+  async updateAccountStatus(
+    id: string,
+    dto: UpdatePlumberAccountStatusDto,
+    adminUserId?: string,
+  ) {
+    const plumber = await this.resolvePlumber(id);
+    const targetUserStatus = dto.status as UserStatus;
+
+    if (plumber.userId) {
+      await this.prisma.user.update({
+        where: { id: plumber.userId },
+        data: { status: targetUserStatus },
+      });
+    }
+
+    const updatedPlumber = await this.prisma.plumber.update({
+      where: { id: plumber.id },
+      data: {
+        ...(targetUserStatus !== UserStatus.ACTIVE
+          ? { availability: PlumberAvailability.OFFLINE }
+          : {}),
+      },
+    });
+
+    await this.prisma.notification.create({
+      data: {
+        recipient: plumber.id,
+        title: `Account ${dto.status}`,
+        message:
+          dto.reason ||
+          (dto.status === 'ACTIVE'
+            ? 'Your AquaPro technician account is now active.'
+            : `Your technician account was marked ${dto.status}. Contact support for assistance.`),
+        type: dto.status === 'ACTIVE' ? 'SUCCESS' : 'ALERT',
+        linkUrl: '/profile',
+      },
+    }).catch(() => {});
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action:
+        dto.status === 'ACTIVE'
+          ? 'PLUMBER_ACTIVATED'
+          : dto.status === 'SUSPENDED'
+            ? 'PLUMBER_SUSPENDED'
+            : 'PLUMBER_DEACTIVATED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: {
+        plumberCode: plumber.plumberId,
+        previousUserStatus: plumber.user?.status || 'ACTIVE',
+        newUserStatus: targetUserStatus,
+        reason: dto.reason || null,
+      },
+    });
+
+    return {
+      ...updatedPlumber,
+      accountStatus: plumber.isBlacklisted ? 'BLACKLISTED' : targetUserStatus,
+    };
+  }
+
+  async updateBlacklist(
+    id: string,
+    dto: UpdatePlumberBlacklistDto,
+    adminUserId?: string,
+  ) {
+    const plumber = await this.resolvePlumber(id);
+    const isBlacklisted = Boolean(dto.isBlacklisted);
+
+    if (plumber.userId) {
+      await this.prisma.user.update({
+        where: { id: plumber.userId },
+        data: {
+          status: isBlacklisted ? UserStatus.BLOCKED : UserStatus.ACTIVE,
+        },
+      });
+    }
+
+    const updated = await this.prisma.plumber.update({
+      where: { id: plumber.id },
+      data: {
+        isBlacklisted,
+        ...(isBlacklisted ? { availability: PlumberAvailability.OFFLINE } : {}),
+      },
+    });
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: isBlacklisted ? 'PLUMBER_BLACKLISTED' : 'PLUMBER_UNBLACKLISTED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: {
+        plumberCode: plumber.plumberId,
+        reason: dto.reason || null,
+      },
+    });
+
+    return {
+      ...updated,
+      accountStatus: isBlacklisted ? 'BLACKLISTED' : 'ACTIVE',
+    };
+  }
+
+  async updateInternalNotes(
+    id: string,
+    dto: UpdatePlumberNotesDto,
+    adminUserId?: string,
+  ) {
+    const plumber = await this.resolvePlumber(id);
+    const updated = await this.prisma.plumber.update({
+      where: { id: plumber.id },
+      data: { internalNotes: dto.internalNotes ?? '' },
+    });
+
+    await this.auditLog?.log({
+      userId: adminUserId,
+      action: 'PLUMBER_NOTES_UPDATED',
+      entity: 'Plumber',
+      entityId: plumber.id,
+      details: { plumberCode: plumber.plumberId },
+    });
+
+    return updated;
   }
 
   // Attendance Management
@@ -344,41 +1171,78 @@ export class PlumbersService {
       },
     });
 
+    await this.auditLog?.log({
+      action: `LEAVE_${status}`,
+      entity: 'Attendance',
+      entityId: leaveId,
+      details: { plumberId: leave.plumberId, remarks },
+    });
+
     return { message: `Leave application ${status.toLowerCase()}`, leave: updated };
   }
 
   // Dynamic Plumber Field Dashboard Live Metrics
   async getDashboardStats(plumberId: string) {
+    const plumber = await this.resolvePlumber(plumberId);
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+    const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
 
-    const [todayJobsCount, activeJobsCount, completedJobsCount, pendingAttendance, pendingMaterials] = await Promise.all([
+    const [
+      todayJobsCount,
+      activeJobsCount,
+      completedJobsCount,
+      pendingAttendance,
+      pendingMaterials,
+      monthMilestones,
+    ] = await Promise.all([
       this.prisma.job.count({
-        where: { plumberId, createdAt: { gte: today } },
-      }).catch(() => 2),
+        where: { plumberId: plumber.id, createdAt: { gte: today } },
+      }),
       this.prisma.job.count({
-        where: { plumberId, status: { in: ['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS'] } },
-      }).catch(() => 2),
+        where: {
+          plumberId: plumber.id,
+          status: { in: ['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS'] },
+        },
+      }),
       this.prisma.job.count({
-        where: { plumberId, status: 'COMPLETED' },
-      }).catch(() => 42),
+        where: { plumberId: plumber.id, status: { in: ['COMPLETED', 'INSPECTED'] } },
+      }),
       this.prisma.attendance.findFirst({
-        where: { plumberId, date: today },
-      }).catch(() => null),
+        where: { plumberId: plumber.id, date: today },
+      }),
       this.prisma.materialRequest.count({
-        where: { plumberId, status: 'PENDING' },
-      }).catch(() => 1),
+        where: { plumberId: plumber.id, status: 'PENDING' },
+      }),
+      this.prisma.jobPaymentMilestone.findMany({
+        where: {
+          plumberId: plumber.id,
+          status: 'PAID',
+          createdAt: { gte: monthStart },
+        },
+        select: { amount: true },
+      }),
     ]);
+
+    const monthEarningsEstimate = monthMilestones.reduce(
+      (sum, m) => sum + Number(m.amount || 0),
+      0,
+    );
 
     return {
       todayJobsCount,
       activeJobsCount,
       completedJobsCount,
       isCheckedIn: Boolean(pendingAttendance?.checkIn && !pendingAttendance?.checkOut),
-      checkInTime: pendingAttendance?.checkIn ? new Date(pendingAttendance.checkIn).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null,
+      checkInTime: pendingAttendance?.checkIn
+        ? new Date(pendingAttendance.checkIn).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : null,
       pendingMaterialRequestsCount: pendingMaterials,
-      monthEarningsEstimate: 38450,
-      fieldRating: 4.95,
+      monthEarningsEstimate: Math.round(monthEarningsEstimate),
+      fieldRating: Number(plumber.rating || 0),
     };
   }
 
@@ -846,7 +1710,7 @@ export class PlumbersService {
           plumberId: plumber.id,
           docType: body.docType.trim(),
           documentUrl: body.docUrl,
-          verified: true,
+          verified: false,
         },
       }).catch(() => {});
     }

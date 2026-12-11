@@ -1,10 +1,14 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import * as argon2 from 'argon2';
+import { AuditLogService } from '../../common/services/audit-log.service';
 
 @Injectable()
 export class OperationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditLog?: AuditLogService,
+  ) {}
 
   // Supervisors
   async getSupervisors() {
@@ -938,6 +942,13 @@ export class OperationsService {
         type: body.status === 'RESOLVED' ? 'SUCCESS' : 'INFO',
         linkUrl: `/profile/complaints`,
       },
+    });
+
+    await this.auditLog?.log({
+      action: 'COMPLAINT_RESPONDED',
+      entity: 'Complaint',
+      entityId: id,
+      details: { complaintNumber: existing.complaintNumber, status: body.status },
     });
 
     return updated;

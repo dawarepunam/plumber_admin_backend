@@ -1,8 +1,9 @@
-import { Injectable, OnModuleInit, UnauthorizedException, ForbiddenException, ConflictException, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, OnModuleInit, UnauthorizedException, ForbiddenException, ConflictException, NotFoundException, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
 import { MailService } from '../mail/mail.service';
+import { AuditLogService } from '../../common/services/audit-log.service';
 import { LoginDto, GoogleLoginDto, RefreshTokenDto, CustomerRegisterDto, PlumberRegisterDto, CustomerLoginDto, SendOtpDto, VerifyOtpDto, CustomerGoogleLoginDto, ForgotPasswordDto, ResetPasswordDto } from './dto/auth.dto';
 import * as argon2 from 'argon2';
 import * as crypto from 'crypto';
@@ -19,6 +20,7 @@ export class AuthService implements OnModuleInit {
     private jwtService: JwtService,
     private configService: ConfigService,
     private mailService: MailService,
+    @Optional() private readonly auditLog?: AuditLogService,
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     this.googleClient = new OAuth2Client(clientId);
@@ -45,7 +47,6 @@ export class AuthService implements OnModuleInit {
       }
 
       if ((await this.prisma.plumber.count()) === 0) {
-        const plumberPwd = await argon2.hash('Plumber@123');
         await this.prisma.plumber.createMany({
           data: [
             {
@@ -53,7 +54,6 @@ export class AuthService implements OnModuleInit {
               fullName: 'Marcus Thorne',
               phone: '+1-555-0211',
               email: 'marcus.plumber@plumbing.com',
-              passwordHash: plumberPwd,
               experienceYears: 8,
               skills: ['Master Pipe Fitting', 'Emergency Leak Sealing'],
               serviceAreas: ['Viman Nagar', 'Kalyani Nagar'],
@@ -70,7 +70,6 @@ export class AuthService implements OnModuleInit {
               fullName: 'Pramila Malusare',
               phone: '8624847832',
               email: 'pramila@aquapro.in',
-              passwordHash: plumberPwd,
               experienceYears: 5,
               skills: ['Tap & Mixer Repair', 'Pipe Fitting', 'Bathroom Leakage'],
               serviceAreas: ['Viman Nagar', 'Karve Nagar'],
@@ -121,12 +120,34 @@ export class AuthService implements OnModuleInit {
 
     const isValid = await argon2.verify(user.passwordHash, loginDto.password.trim());
     if (!isValid) {
+      await this.auditLog?.log({
+        userId: user.id,
+        action: 'ADMIN_LOGIN_FAILED',
+        entity: 'User',
+        entityId: user.id,
+        details: { email: user.email, reason: 'Invalid password' },
+      });
       throw new UnauthorizedException('Invalid email or password credentials');
     }
 
     if (user.role !== UserRole.ADMIN && user.role !== UserRole.SUPER_ADMIN) {
+      await this.auditLog?.log({
+        userId: user.id,
+        action: 'ADMIN_LOGIN_FORBIDDEN',
+        entity: 'User',
+        entityId: user.id,
+        details: { email: user.email, role: user.role },
+      });
       throw new ForbiddenException('Access denied. Admin portal requires administrative privileges.');
     }
+
+    await this.auditLog?.log({
+      userId: user.id,
+      action: 'ADMIN_LOGIN_SUCCESS',
+      entity: 'User',
+      entityId: user.id,
+      details: { email: user.email, role: user.role },
+    });
 
     return this.generateTokens(user);
   }
@@ -178,6 +199,14 @@ export class AuthService implements OnModuleInit {
         throw new ForbiddenException('Access Restricted: Non-admin Google account.');
       }
     }
+
+    await this.auditLog?.log({
+      userId: user.id,
+      action: 'ADMIN_GOOGLE_LOGIN_SUCCESS',
+      entity: 'User',
+      entityId: user.id,
+      details: { email: user.email, role: user.role },
+    });
 
     return this.generateTokens(user);
   }
@@ -477,9 +506,7 @@ export class AuthService implements OnModuleInit {
     };
   }
 
-  // 4. In-Memory Secure OTP Store (With 5-minute expiry, attempts counter & SHA-256 hash)
-  private static otpStore = new Map<string, { hash: string; expiresAt: number; attempts: number; lastSentAt: number }>();
-
+  // 4. PostgreSQL-Persisted Secure OTP Store (5-minute expiry, attempts counter & SHA-256 hash)
   async sendOtp(dto: SendOtpDto) {
     const rawTarget = dto.phone ? dto.phone.trim() : '';
     const isEmail = rawTarget.includes('@');
@@ -492,11 +519,18 @@ export class AuthService implements OnModuleInit {
       throw new ConflictException('Valid email address required');
     }
 
-    const now = Date.now();
-    const existing = AuthService.otpStore.get(targetKey);
+    if (!isEmail) {
+      throw new BadRequestException('SMS OTP is not configured. Please use Email OTP.');
+    }
+
+    const now = new Date();
+    const existing = await this.prisma.otpVerification.findUnique({
+      where: { target: targetKey },
+    });
+
     // Rate limit cooldown of 30 seconds
-    if (existing && (now - existing.lastSentAt) < 30000) {
-      const waitSec = Math.ceil((30000 - (now - existing.lastSentAt)) / 1000);
+    if (existing && !existing.consumedAt && (now.getTime() - existing.lastSentAt.getTime()) < 30000) {
+      const waitSec = Math.ceil((30000 - (now.getTime() - existing.lastSentAt.getTime())) / 1000);
       throw new ConflictException(`Please wait ${waitSec} seconds before requesting another OTP`);
     }
 
@@ -504,43 +538,54 @@ export class AuthService implements OnModuleInit {
     const randomInt = crypto.randomInt(100000, 999999);
     const code = randomInt.toString();
     const hash = crypto.createHash('sha256').update(code).digest('hex');
+    const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
 
-    AuthService.otpStore.set(targetKey, {
-      hash,
-      expiresAt: now + 5 * 60 * 1000, // 5 minutes validity
-      attempts: 0,
-      lastSentAt: now,
+    await this.prisma.otpVerification.upsert({
+      where: { target: targetKey },
+      update: {
+        channel: 'EMAIL',
+        otpHash: hash,
+        expiresAt,
+        attempts: 0,
+        lastSentAt: now,
+        consumedAt: null,
+      },
+      create: {
+        target: targetKey,
+        channel: 'EMAIL',
+        otpHash: hash,
+        expiresAt,
+        attempts: 0,
+        lastSentAt: now,
+      },
     });
 
-    if (isEmail) {
-      this.logger.log(`[AquaPro Email OTP Service] Dispatched OTP [ ${code} ] to registered email: ${targetKey}`);
-      // Send real email via Gmail SMTP
-      await this.mailService.sendMail({
-        to: targetKey,
-        subject: 'Your AquaPro Login Verification Code',
-        html: this.mailService.getAquaProTemplate(
-          'Login Verification Code',
-          `Hello,`,
-          `You have requested to sign in to your AquaPro Customer Account. Please use the 6-digit verification code below:
+    const mailResult = await this.mailService.sendMail({
+      to: targetKey,
+      subject: 'Your AquaPro Login Verification Code',
+      html: this.mailService.getAquaProTemplate(
+        'Login Verification Code',
+        `Hello,`,
+        `You have requested to sign in to your AquaPro Customer Account. Please use the 6-digit verification code below:
           <div style="text-align: center;">
             <div class="otp-code">${code}</div>
           </div>
           This code is strictly confidential and will expire in <strong>5 minutes</strong>. If you did not request this login, please contact our support team immediately.`
-        ),
-      });
-    } else {
-      this.logger.log(`[AquaPro SMS Gateway] Dispatched 6-digit SMS OTP to: +91${targetKey}`);
+      ),
+    });
+
+    if (!mailResult.success) {
+      await this.prisma.otpVerification.delete({ where: { target: targetKey } }).catch(() => {});
+      throw new BadRequestException(mailResult.error || 'Failed to send OTP email. Please try again.');
     }
 
-    const maskedTarget = isEmail
-      ? `${targetKey.slice(0, 3)}***@${targetKey.split('@')[1]}`
-      : `+91 ${targetKey.slice(0, 2)}******${targetKey.slice(-2)}`;
+    const maskedTarget = `${targetKey.slice(0, 3)}***@${targetKey.split('@')[1]}`;
 
     return {
       success: true,
       message: `OTP sent successfully to ${maskedTarget}`,
       expiresInSeconds: 300,
-      deliveryChannel: isEmail ? 'EMAIL' : 'SMS',
+      deliveryChannel: 'EMAIL',
     };
   }
 
@@ -548,30 +593,38 @@ export class AuthService implements OnModuleInit {
     const rawTarget = dto.phone ? dto.phone.trim() : '';
     const isEmail = rawTarget.includes('@');
     const targetKey = isEmail ? rawTarget.toLowerCase() : rawTarget.replace(/[^0-9]/g, '');
-    const entry = AuthService.otpStore.get(targetKey);
+    const entry = await this.prisma.otpVerification.findUnique({
+      where: { target: targetKey },
+    });
 
-    if (!entry) {
+    if (!entry || entry.consumedAt) {
       throw new UnauthorizedException('No active OTP found. Please request a new OTP.');
     }
 
-    if (Date.now() > entry.expiresAt) {
-      AuthService.otpStore.delete(targetKey);
+    if (new Date() > entry.expiresAt) {
+      await this.prisma.otpVerification.delete({ where: { target: targetKey } }).catch(() => {});
       throw new UnauthorizedException('OTP has expired. Please request a new code.');
     }
 
     if (entry.attempts >= 5) {
-      AuthService.otpStore.delete(targetKey);
+      await this.prisma.otpVerification.delete({ where: { target: targetKey } }).catch(() => {});
       throw new ForbiddenException('Too many incorrect attempts. Please request a new OTP.');
     }
 
     const suppliedHash = crypto.createHash('sha256').update(dto.otp.trim()).digest('hex');
-    if (entry.hash !== suppliedHash) {
-      entry.attempts++;
-      throw new UnauthorizedException(`Invalid verification code. ${5 - entry.attempts} attempts remaining.`);
+    if (entry.otpHash !== suppliedHash) {
+      const updated = await this.prisma.otpVerification.update({
+        where: { target: targetKey },
+        data: { attempts: { increment: 1 } },
+      });
+      throw new UnauthorizedException(`Invalid verification code. ${Math.max(0, 5 - updated.attempts)} attempts remaining.`);
     }
 
     // Successfully verified -> consume OTP immediately
-    AuthService.otpStore.delete(targetKey);
+    await this.prisma.otpVerification.update({
+      where: { target: targetKey },
+      data: { consumedAt: new Date() },
+    });
 
     // Find customer by phone or email, or auto-provision customer profile
     let user = await this.prisma.user.findFirst({
@@ -664,26 +717,34 @@ export class AuthService implements OnModuleInit {
     const isEmail = rawTarget.includes('@');
     const target = isEmail ? rawTarget.toLowerCase() : rawTarget.replace(/[^0-9]/g, '');
 
-    const record = AuthService.otpStore.get(target);
-    if (!record) {
+    const record = await this.prisma.otpVerification.findUnique({
+      where: { target },
+    });
+    if (!record || record.consumedAt) {
       throw new UnauthorizedException('OTP expired or not requested. Please request a new OTP.');
     }
-    if (Date.now() > record.expiresAt) {
-      AuthService.otpStore.delete(target);
+    if (new Date() > record.expiresAt) {
+      await this.prisma.otpVerification.delete({ where: { target } }).catch(() => {});
       throw new UnauthorizedException('OTP has expired. Please request a new OTP.');
     }
     if (record.attempts >= 5) {
-      AuthService.otpStore.delete(target);
+      await this.prisma.otpVerification.delete({ where: { target } }).catch(() => {});
       throw new ForbiddenException('Maximum verification attempts exceeded. Please request a new OTP.');
     }
 
     const suppliedHash = crypto.createHash('sha256').update(dto.otp.trim()).digest('hex');
-    if (record.hash !== suppliedHash) {
-      record.attempts += 1;
-      throw new UnauthorizedException(`Invalid OTP. ${5 - record.attempts} attempts remaining.`);
+    if (record.otpHash !== suppliedHash) {
+      const updated = await this.prisma.otpVerification.update({
+        where: { target },
+        data: { attempts: { increment: 1 } },
+      });
+      throw new UnauthorizedException(`Invalid OTP. ${Math.max(0, 5 - updated.attempts)} attempts remaining.`);
     }
 
-    AuthService.otpStore.delete(target);
+    await this.prisma.otpVerification.update({
+      where: { target },
+      data: { consumedAt: new Date() },
+    });
 
     const user = await this.prisma.user.findFirst({
       where: isEmail
@@ -907,11 +968,26 @@ export class AuthService implements OnModuleInit {
     if (user) {
       const resetToken = Math.floor(100000 + Math.random() * 900000).toString();
       const hash = crypto.createHash('sha256').update(resetToken).digest('hex');
-      AuthService.otpStore.set(`reset_${email}`, {
-        hash,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        attempts: 0,
-        lastSentAt: Date.now(),
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 15 * 60 * 1000);
+      await this.prisma.otpVerification.upsert({
+        where: { target: `reset_${email}` },
+        update: {
+          channel: 'EMAIL',
+          otpHash: hash,
+          expiresAt,
+          attempts: 0,
+          lastSentAt: now,
+          consumedAt: null,
+        },
+        create: {
+          target: `reset_${email}`,
+          channel: 'EMAIL',
+          otpHash: hash,
+          expiresAt,
+          attempts: 0,
+          lastSentAt: now,
+        },
       });
       this.logger.log(`[Email Reset Service] Reset token for ${email}: ${resetToken}`);
 
@@ -946,10 +1022,12 @@ export class AuthService implements OnModuleInit {
 
   async resetPassword(dto: ResetPasswordDto) {
     const email = dto.email.trim().toLowerCase();
-    const entry = AuthService.otpStore.get(`reset_${email}`);
+    const entry = await this.prisma.otpVerification.findUnique({
+      where: { target: `reset_${email}` },
+    });
 
     const suppliedHash = crypto.createHash('sha256').update(dto.token.trim()).digest('hex');
-    if (!entry || entry.hash !== suppliedHash || Date.now() > entry.expiresAt) {
+    if (!entry || entry.consumedAt || entry.otpHash !== suppliedHash || new Date() > entry.expiresAt) {
       throw new UnauthorizedException('Invalid or expired password reset token');
     }
 
@@ -959,7 +1037,10 @@ export class AuthService implements OnModuleInit {
       data: { passwordHash: hashedPassword },
     });
 
-    AuthService.otpStore.delete(`reset_${email}`);
+    await this.prisma.otpVerification.update({
+      where: { target: `reset_${email}` },
+      data: { consumedAt: new Date() },
+    });
     return {
       success: true,
       message: 'Password has been updated successfully. You can now login.',

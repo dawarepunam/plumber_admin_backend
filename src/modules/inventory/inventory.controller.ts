@@ -1,6 +1,10 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PrismaService } from '../../database/prisma.service';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { UserRole } from '@prisma/client';
 
 const DEFAULT_PLUMBING_MATERIALS = [
   {
@@ -150,11 +154,14 @@ const DEFAULT_PLUMBING_MATERIALS = [
 ];
 
 @ApiTags('Inventory')
+@ApiBearerAuth('JWT-auth')
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('inventory')
 export class InventoryController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Get('materials')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.PLUMBER)
   @ApiOperation({ summary: 'List all materials and stock ledger calculations' })
   async findAll() {
     const existingCount = await this.prisma.material.count();
@@ -181,6 +188,7 @@ export class InventoryController {
   }
 
   @Post('materials')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Add a new plumbing material / part to central inventory' })
   async createMaterial(
     @Body()

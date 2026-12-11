@@ -1,12 +1,16 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ServiceUnavailableException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateCustomerAddressDto, UpdateCustomerAddressDto } from './dto/customer-address.dto';
+import { AuditLogService } from '../../common/services/audit-log.service';
 
 @Injectable()
 export class CustomersService {
   private readonly logger = new Logger(CustomersService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly auditLog?: AuditLogService,
+  ) {}
 
   async findAll(query: {
     search?: string;
@@ -399,23 +403,37 @@ export class CustomersService {
 
   // Update Status / VIP
   async updateStatus(id: string, body: { status?: string; isBlacklisted?: boolean; isVip?: boolean }) {
-    return this.prisma.customer.update({
+    const updated = await this.prisma.customer.update({
       where: { id },
       data: {
         ...(body.status ? { status: body.status as any } : {}),
         ...(body.isBlacklisted !== undefined ? { isBlacklisted: body.isBlacklisted } : {}),
       },
     });
+    await this.auditLog?.log({
+      action: 'CUSTOMER_STATUS_UPDATED',
+      entity: 'Customer',
+      entityId: id,
+      details: body,
+    });
+    return updated;
   }
 
   // Toggle Blacklist
   async toggleBlacklist(id: string) {
     const customer = await this.prisma.customer.findUnique({ where: { id } });
     if (!customer) throw new NotFoundException('Customer not found');
-    return this.prisma.customer.update({
+    const updated = await this.prisma.customer.update({
       where: { id },
       data: { isBlacklisted: !customer.isBlacklisted },
     });
+    await this.auditLog?.log({
+      action: updated.isBlacklisted ? 'CUSTOMER_BLACKLISTED' : 'CUSTOMER_UNBLACKLISTED',
+      entity: 'Customer',
+      entityId: id,
+      details: { customerId: customer.customerId, fullName: customer.fullName },
+    });
+    return updated;
   }
 
   // Internal Notes

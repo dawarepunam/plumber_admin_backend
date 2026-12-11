@@ -1,12 +1,17 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { MailService } from '../mail/mail.service';
+import { AuditLogService } from '../../common/services/audit-log.service';
 
 @Injectable()
 export class JobsService {
   private readonly logger = new Logger(JobsService.name);
 
-  constructor(private prisma: PrismaService, private mailService: MailService) {}
+  constructor(
+    private prisma: PrismaService,
+    private mailService: MailService,
+    @Optional() private readonly auditLog?: AuditLogService,
+  ) {}
 
   async findAll(query?: { status?: string; plumberId?: string; search?: string }) {
     const where: any = {};
@@ -112,6 +117,387 @@ export class JobsService {
     return { ...job, supervisorVisitRequest };
   }
 
+  private haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  private resolveJobLocation(job: any): {
+    latitude: number | null;
+    longitude: number | null;
+    hasCoordinates: boolean;
+    area: string | null;
+    city: string | null;
+    pinCode: string | null;
+    addressLine: string;
+  } {
+    const custAddresses: any[] = Array.isArray(job?.booking?.customer?.addresses)
+      ? job.booking.customer.addresses
+      : [];
+    const defaultAddr = custAddresses.find((a) => a.isDefault) || custAddresses[0] || null;
+    const addr = job?.address || job?.booking?.address || defaultAddr;
+
+    const rawLat = addr?.latitude;
+    const rawLng = addr?.longitude;
+    const lat = rawLat !== null && rawLat !== undefined && Number.isFinite(Number(rawLat)) ? Number(rawLat) : null;
+    const lng = rawLng !== null && rawLng !== undefined && Number.isFinite(Number(rawLng)) ? Number(rawLng) : null;
+    const area = addr?.area || job?.booking?.customer?.area || job?.booking?.enquiry?.locationArea || null;
+    const city = addr?.city || job?.booking?.customer?.city || null;
+    const pinCode = addr?.pinCode || job?.booking?.customer?.pinCode || null;
+    const addressLine = [addr?.addressLine, area, city, pinCode].filter(Boolean).join(', ') || 'Address not provided';
+
+    return {
+      latitude: lat,
+      longitude: lng,
+      hasCoordinates: lat !== null && lng !== null,
+      area,
+      city,
+      pinCode,
+      addressLine,
+    };
+  }
+
+  private extractJobSkillTokens(job: any): string[] {
+    const rawText = [
+      job?.service?.name,
+      job?.booking?.service?.name,
+      job?.booking?.service?.category?.name,
+      job?.booking?.enquiry?.serviceName,
+      job?.booking?.enquiry?.description,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+
+    const stopWords = new Set([
+      'and', 'for', 'the', 'with', 'from', 'into', 'service', 'services',
+      'plumbing', 'plumber', 'work', 'repair', 'repairs', 'installation', 'install',
+      'issue', 'problem', 'needed', 'standard', 'general', 'check', 'fix',
+    ]);
+
+    const tokens = rawText
+      .split(/[^a-z0-9]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 3 && !stopWords.has(t));
+
+    return Array.from(new Set(tokens));
+  }
+
+  async getDispatchQueue() {
+    const priorityRank: Record<string, number> = { EMERGENCY: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+
+    const jobs = await this.prisma.job.findMany({
+      where: {
+        plumberId: null,
+        status: { notIn: ['COMPLETED', 'INSPECTED', 'CANCELLED'] },
+        booking: { status: { not: 'CANCELLED' } },
+      },
+      include: {
+        address: true,
+        service: { include: { category: true } },
+        booking: {
+          include: {
+            address: true,
+            customer: { include: { addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] } } },
+            service: { include: { category: true } },
+            enquiry: true,
+          },
+        },
+      },
+      orderBy: [{ createdAt: 'asc' }],
+    });
+
+    const enriched = jobs.map((j) => ({
+      ...j,
+      estimatedCost: Number(j.booking?.estimatedCost || 0),
+      jobLocation: this.resolveJobLocation(j),
+      skillKeywords: this.extractJobSkillTokens(j),
+    }));
+
+    enriched.sort((a, b) => {
+      const pa = priorityRank[a.priority] ?? 2;
+      const pb = priorityRank[b.priority] ?? 2;
+      if (pa !== pb) return pa - pb;
+      const da = a.booking?.scheduledDate ? new Date(a.booking.scheduledDate).getTime() : 0;
+      const db = b.booking?.scheduledDate ? new Date(b.booking.scheduledDate).getTime() : 0;
+      return da - db;
+    });
+
+    return enriched;
+  }
+
+  async getDispatchCandidates(
+    jobId: string,
+    query?: {
+      search?: string;
+      maxDistanceKm?: string | number;
+      onlyAvailable?: string | boolean;
+      onlyVerified?: string | boolean;
+      skill?: string;
+      serviceArea?: string;
+    },
+  ) {
+    const job = await this.prisma.job.findFirst({
+      where: { OR: [{ id: jobId }, { jobNumber: jobId }] },
+      include: {
+        address: true,
+        service: { include: { category: true } },
+        booking: {
+          include: {
+            address: true,
+            customer: { include: { addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] } } },
+            service: { include: { category: true } },
+            enquiry: true,
+          },
+        },
+      },
+    });
+    if (!job) throw new NotFoundException('Work Order / Job not found');
+
+    const ACTIVE_JOB_STATUSES = [
+      'ASSIGNED',
+      'EN_ROUTE',
+      'ARRIVED',
+      'IN_PROGRESS',
+      'PAUSED',
+      'WAITING_FOR_MATERIALS',
+    ];
+
+    const [plumbers, activeJobs] = await Promise.all([
+      this.prisma.plumber.findMany({
+        where: { deletedAt: null },
+        include: {
+          user: { select: { id: true, status: true, email: true } },
+          _count: { select: { jobs: true, complaints: true } },
+        },
+        orderBy: [{ rating: 'desc' }, { createdAt: 'desc' }],
+      }),
+      this.prisma.job.findMany({
+        where: {
+          plumberId: { not: null },
+          status: { in: ACTIVE_JOB_STATUSES as any },
+        },
+        select: {
+          id: true,
+          jobNumber: true,
+          status: true,
+          plumberId: true,
+          booking: { select: { scheduledDate: true, scheduledSlot: true } },
+        },
+      }),
+    ]);
+
+    const activeByPlumber = new Map<string, any>();
+    for (const aj of activeJobs) {
+      if (aj.plumberId && !activeByPlumber.has(aj.plumberId)) {
+        activeByPlumber.set(aj.plumberId, aj);
+      }
+    }
+
+    const jobLoc = this.resolveJobLocation(job);
+    const skillKeywords = this.extractJobSkillTokens(job);
+    const nowMs = Date.now();
+    const STALE_THRESHOLD_MIN = 30;
+
+    let candidates = plumbers.map((p) => {
+      const hasValidPlumberGps =
+        p.currentLatitude !== null &&
+        p.currentLatitude !== undefined &&
+        p.currentLongitude !== null &&
+        p.currentLongitude !== undefined &&
+        Number.isFinite(Number(p.currentLatitude)) &&
+        Number.isFinite(Number(p.currentLongitude));
+
+      const locationAgeMinutes = p.locationUpdatedAt
+        ? Math.max(0, Math.round((nowMs - new Date(p.locationUpdatedAt).getTime()) / 60000))
+        : null;
+
+      let gpsStatus: 'FRESH' | 'STALE' | 'UNAVAILABLE' = 'UNAVAILABLE';
+      if (hasValidPlumberGps) {
+        gpsStatus =
+          locationAgeMinutes !== null && locationAgeMinutes <= STALE_THRESHOLD_MIN
+            ? 'FRESH'
+            : 'STALE';
+      }
+
+      const distanceKm =
+        hasValidPlumberGps && jobLoc.hasCoordinates
+          ? Math.round(
+              this.haversineKm(
+                Number(p.currentLatitude),
+                Number(p.currentLongitude),
+                jobLoc.latitude!,
+                jobLoc.longitude!,
+              ) * 100,
+            ) / 100
+          : null;
+
+      const plumberSkills = Array.isArray(p.skills) ? p.skills : [];
+      const matchedSkills = plumberSkills.filter((ps) => {
+        const psLower = ps.toLowerCase();
+        return (
+          skillKeywords.some((kw) => psLower.includes(kw)) ||
+          (query?.skill ? psLower.includes(query.skill.toLowerCase()) : false)
+        );
+      });
+
+      const plumberAreas = Array.isArray(p.serviceAreas) ? p.serviceAreas : [];
+      const jobAreaLower = (jobLoc.area || '').toLowerCase();
+      const jobCityLower = (jobLoc.city || '').toLowerCase();
+      const matchedAreas = plumberAreas.filter((pa) => {
+        const paLower = pa.toLowerCase();
+        return (
+          (jobAreaLower && (paLower.includes(jobAreaLower) || jobAreaLower.includes(paLower))) ||
+          (jobCityLower && paLower.includes(jobCityLower))
+        );
+      });
+      const matchedArea = matchedAreas.length > 0;
+
+      const activeJob = activeByPlumber.get(p.id) || null;
+      const userStatus = p.user?.status || 'ACTIVE';
+      const accountStatus = p.isBlacklisted ? 'BLACKLISTED' : userStatus;
+
+      const ineligibleReasons: string[] = [];
+      if (p.isBlacklisted) ineligibleReasons.push('Blacklisted technician');
+      if (['SUSPENDED', 'BLOCKED', 'INACTIVE'].includes(userStatus)) {
+        ineligibleReasons.push(`Account is ${userStatus}`);
+      }
+      if (p.verificationStatus === 'REJECTED') {
+        ineligibleReasons.push('Verification rejected');
+      }
+      if (p.availability !== 'AVAILABLE') {
+        ineligibleReasons.push(`Availability is ${p.availability}`);
+      }
+      if (activeJob) {
+        ineligibleReasons.push(`Busy on ${activeJob.jobNumber} (${activeJob.status})`);
+      }
+
+      const isEligible = ineligibleReasons.length === 0;
+
+      // Transparent deterministic score (0 - 100) from real attributes only
+      let matchScore = 0;
+      if (matchedSkills.length > 0) matchScore += Math.min(35, matchedSkills.length * 15 + 15);
+      if (matchedArea) matchScore += 25;
+      if (distanceKm !== null) {
+        if (distanceKm <= 3) matchScore += 25;
+        else if (distanceKm <= 7) matchScore += 18;
+        else if (distanceKm <= 15) matchScore += 10;
+        else matchScore += 4;
+        if (gpsStatus === 'STALE') matchScore = Math.max(0, matchScore - 5);
+      }
+      matchScore += Math.min(15, Math.round(Number(p.rating || 0) * 2 + Math.min(5, p.experienceYears || 0)));
+
+      return {
+        id: p.id,
+        plumberId: p.plumberId,
+        fullName: p.fullName,
+        phone: p.phone,
+        email: p.email,
+        avatarUrl: p.avatarUrl,
+        experienceYears: p.experienceYears,
+        rating: Number(p.rating || 0),
+        skills: plumberSkills,
+        matchedSkills,
+        serviceAreas: plumberAreas,
+        matchedAreas,
+        matchedArea,
+        availability: p.availability,
+        verificationStatus: p.verificationStatus,
+        accountStatus,
+        isBlacklisted: Boolean(p.isBlacklisted),
+        activeJob,
+        hasActiveJob: Boolean(activeJob),
+        gpsStatus,
+        hasLocation: hasValidPlumberGps,
+        currentLatitude: hasValidPlumberGps ? Number(p.currentLatitude) : null,
+        currentLongitude: hasValidPlumberGps ? Number(p.currentLongitude) : null,
+        locationUpdatedAt: p.locationUpdatedAt,
+        locationAgeMinutes,
+        distanceKm,
+        matchScore,
+        isEligible,
+        ineligibleReasons,
+      };
+    });
+
+    if (query?.search && query.search.trim()) {
+      const q = query.search.trim().toLowerCase();
+      candidates = candidates.filter(
+        (c) =>
+          c.fullName.toLowerCase().includes(q) ||
+          c.plumberId.toLowerCase().includes(q) ||
+          c.phone.includes(q) ||
+          c.skills.some((s) => s.toLowerCase().includes(q)) ||
+          c.serviceAreas.some((a) => a.toLowerCase().includes(q)),
+      );
+    }
+
+    if (query?.skill && query.skill !== 'ALL') {
+      const sk = query.skill.toLowerCase();
+      candidates = candidates.filter((c) => c.skills.some((s) => s.toLowerCase().includes(sk)));
+    }
+
+    if (query?.serviceArea && query.serviceArea !== 'ALL') {
+      const sa = query.serviceArea.toLowerCase();
+      candidates = candidates.filter((c) => c.serviceAreas.some((a) => a.toLowerCase().includes(sa)));
+    }
+
+    if (query?.onlyAvailable === true || query?.onlyAvailable === 'true') {
+      candidates = candidates.filter((c) => c.isEligible);
+    }
+
+    if (query?.onlyVerified === true || query?.onlyVerified === 'true') {
+      candidates = candidates.filter((c) => c.verificationStatus === 'VERIFIED');
+    }
+
+    const maxDist = Number(query?.maxDistanceKm);
+    if (query?.maxDistanceKm !== undefined && query?.maxDistanceKm !== '' && Number.isFinite(maxDist) && maxDist > 0) {
+      candidates = candidates.filter((c) => c.distanceKm !== null && c.distanceKm <= maxDist);
+    }
+
+    candidates.sort((a, b) => {
+      if (a.isEligible !== b.isEligible) return a.isEligible ? -1 : 1;
+      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+      if (a.distanceKm !== null && b.distanceKm !== null) return a.distanceKm - b.distanceKm;
+      if (a.distanceKm !== null) return -1;
+      if (b.distanceKm !== null) return 1;
+      return b.rating - a.rating;
+    });
+
+    return {
+      job: {
+        id: job.id,
+        jobNumber: job.jobNumber,
+        status: job.status,
+        priority: job.priority,
+        plumberId: job.plumberId,
+        serviceName: job.booking?.service?.name || job.service?.name || 'Plumbing Service',
+        serviceCategory: job.booking?.service?.category?.name || job.service?.category?.name || null,
+        scheduledDate: job.booking?.scheduledDate || null,
+        scheduledSlot: job.booking?.scheduledSlot || null,
+        estimatedCost: Number(job.booking?.estimatedCost || 0),
+        customerName: job.booking?.customer?.fullName || 'Customer',
+        customerPhone: job.booking?.customer?.phone || '—',
+        description: job.booking?.enquiry?.description || job.booking?.notes || '',
+      },
+      jobLocation: jobLoc,
+      skillKeywords,
+      summary: {
+        totalCandidates: candidates.length,
+        eligibleCount: candidates.filter((c) => c.isEligible).length,
+        withLiveGpsCount: candidates.filter((c) => c.gpsStatus === 'FRESH').length,
+        outdatedLocationCount: candidates.filter((c) => c.gpsStatus === 'STALE').length,
+        unavailableLocationCount: candidates.filter((c) => c.gpsStatus === 'UNAVAILABLE').length,
+      },
+      candidates,
+    };
+  }
+
   // 1. Assign or Reassign Plumber (+ optional Inventory Materials Issue with Stock Deduction + Agreed Payout)
   async assignPlumber(
     jobId: string,
@@ -119,51 +505,130 @@ export class JobsService {
     instructions?: string,
     materials?: Array<{ materialId: string; quantity: number }>,
     agreedAmount?: number,
+    meta?: { dispatchMode?: 'SMART_DISPATCH' | 'MANUAL'; adminUserId?: string },
   ) {
     const job = await this.prisma.job.findUnique({
       where: { id: jobId },
-      include: { booking: { include: { customer: true, service: true } } },
+      include: {
+        address: true,
+        service: { include: { category: true } },
+        booking: {
+          include: {
+            address: true,
+            customer: { include: { addresses: true } },
+            service: { include: { category: true } },
+            enquiry: true,
+          },
+        },
+      },
     });
     if (!job) throw new NotFoundException('Job not found');
 
-    const plumber = await this.prisma.plumber.findUnique({ where: { id: plumberId } });
+    const plumber = await this.prisma.plumber.findUnique({
+      where: { id: plumberId },
+      include: { user: { select: { status: true } } },
+    });
     if (!plumber) throw new NotFoundException('Plumber not found');
 
-    // Enforce 1 active job per plumber at a time
+    const ACTIVE_JOB_STATUSES = [
+      'ASSIGNED',
+      'EN_ROUTE',
+      'ARRIVED',
+      'IN_PROGRESS',
+      'PAUSED',
+      'WAITING_FOR_MATERIALS',
+    ] as const;
+
+    if (['COMPLETED', 'INSPECTED', 'CANCELLED'].includes(job.status) || job.booking?.status === 'CANCELLED') {
+      throw new BadRequestException(
+        `Cannot assign a ${job.status.toLowerCase()} work order (${job.jobNumber}).`,
+      );
+    }
+
+    if (
+      plumber.isBlacklisted ||
+      plumber.user?.status === 'SUSPENDED' ||
+      plumber.user?.status === 'BLOCKED' ||
+      plumber.user?.status === 'INACTIVE'
+    ) {
+      throw new BadRequestException(
+        'Cannot assign a job to a suspended, inactive, or blacklisted plumber.',
+      );
+    }
+
+    if (plumber.verificationStatus === 'REJECTED') {
+      throw new BadRequestException(
+        'Cannot assign a job to a plumber whose verification was rejected.',
+      );
+    }
+
+    if (plumber.availability !== 'AVAILABLE') {
+      throw new BadRequestException(
+        `Plumber is currently ${plumber.availability} and unavailable for new job assignment.`,
+      );
+    }
+
+    // Prevent duplicate assignment on the same work order or any other active job
+    if (job.plumberId === plumberId && ACTIVE_JOB_STATUSES.includes(job.status as any)) {
+      throw new BadRequestException(
+        `Plumber is already actively assigned to this job (${job.jobNumber} - ${job.status}).`,
+      );
+    }
+
+    if (job.plumberId && job.plumberId !== plumberId && ACTIVE_JOB_STATUSES.includes(job.status as any)) {
+      throw new BadRequestException(
+        `Work order ${job.jobNumber} is already assigned to another plumber.`,
+      );
+    }
+
+    // Enforce 1 active job per plumber across all active job statuses from PostgreSQL
     const activeJob = await this.prisma.job.findFirst({
       where: {
         plumberId,
-        id: { not: jobId },
-        status: { in: ['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'IN_PROGRESS'] },
+        status: { in: ACTIVE_JOB_STATUSES as any },
       },
       select: { jobNumber: true, status: true },
     });
     if (activeJob) {
       throw new BadRequestException(
-        `Plumber already has an active job (${activeJob.jobNumber} - ${activeJob.status}). A plumber can only handle 1 job at a time until it is completed.`,
+        `Plumber already has an active job (${activeJob.jobNumber} - ${activeJob.status}). Complete, cancel, or reject the active job before assigning a new one.`,
       );
     }
 
-    // Enforce return-to-Admin-Hub (Viman Nagar Hub: 18.5679, 73.9143, within 2 km) after a completed job
-    const lastCompletedJob = await this.prisma.job.findFirst({
-      where: { plumberId, status: 'COMPLETED' },
-      orderBy: { updatedAt: 'desc' },
-      select: { jobNumber: true },
-    });
-    if (lastCompletedJob && plumber.currentLatitude != null && plumber.currentLongitude != null) {
-      const hubLat = 18.5679;
-      const hubLng = 73.9143;
-      const toRad = (deg: number) => (deg * Math.PI) / 180;
-      const dLat = toRad(plumber.currentLatitude - hubLat);
-      const dLng = toRad(plumber.currentLongitude - hubLng);
-      const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(toRad(hubLat)) * Math.cos(toRad(plumber.currentLatitude)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-      const distKm = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      if (distKm > 2.0) {
-        throw new BadRequestException(
-          `Plumber is currently ${distKm.toFixed(1)} km away from Admin Hub (Viman Nagar Hub). After completing a job, the plumber must return within 2 km of the Admin Hub before receiving the next job.`,
-        );
+    // Enforce configurable Hub return radius ONLY if explicitly configured in PostgreSQL SystemSetting
+    const hubSetting = await this.prisma.systemSetting
+      .findUnique({ where: { key: 'DISPATCH_HUB_SETTINGS' } })
+      .catch(() => null);
+    if (hubSetting?.value) {
+      try {
+        const cfg = JSON.parse(hubSetting.value);
+        const hubLat = Number(cfg?.hubLatitude);
+        const hubLng = Number(cfg?.hubLongitude);
+        const hubRadiusKm = Number(cfg?.hubRadiusKm);
+        if (
+          Number.isFinite(hubLat) &&
+          Number.isFinite(hubLng) &&
+          Number.isFinite(hubRadiusKm) &&
+          hubRadiusKm > 0 &&
+          plumber.currentLatitude != null &&
+          plumber.currentLongitude != null
+        ) {
+          const lastCompletedJob = await this.prisma.job.findFirst({
+            where: { plumberId, status: 'COMPLETED' },
+            orderBy: { updatedAt: 'desc' },
+            select: { jobNumber: true },
+          });
+          if (lastCompletedJob) {
+            const distKm = this.haversineKm(plumber.currentLatitude, plumber.currentLongitude, hubLat, hubLng);
+            if (distKm > hubRadiusKm) {
+              throw new BadRequestException(
+                `Plumber is currently ${distKm.toFixed(1)} km away from the configured Dispatch Hub (limit ${hubRadiusKm} km).`,
+              );
+            }
+          }
+        }
+      } catch (e: any) {
+        if (e instanceof BadRequestException) throw e;
       }
     }
 
@@ -269,6 +734,32 @@ export class JobsService {
       : Math.max(200, Math.round(Number(job.booking?.estimatedCost || 1000) * 0.7));
     await this.configureJobEarning(jobId, payoutAmt, 50, 50).catch(() => {});
 
+    const jobLoc = this.resolveJobLocation(job);
+    const dispatchDistanceKm =
+      jobLoc.hasCoordinates && plumber.currentLatitude != null && plumber.currentLongitude != null
+        ? Math.round(
+            this.haversineKm(plumber.currentLatitude, plumber.currentLongitude, jobLoc.latitude!, jobLoc.longitude!) * 100,
+          ) / 100
+        : null;
+
+    await this.auditLog?.log({
+      userId: meta?.adminUserId || null,
+      action: meta?.dispatchMode === 'SMART_DISPATCH' ? 'SMART_DISPATCH_ASSIGNED' : 'JOB_ASSIGNED',
+      entity: 'Job',
+      entityId: jobId,
+      details: {
+        jobNumber: job.jobNumber,
+        plumberId,
+        plumberCode: plumber.plumberId,
+        plumberName: plumber.fullName,
+        dispatchMode: meta?.dispatchMode || 'MANUAL',
+        agreedAmount: payoutAmt,
+        distanceKm: dispatchDistanceKm,
+        hasPlumberGps: plumber.currentLatitude != null && plumber.currentLongitude != null,
+        hasJobGps: jobLoc.hasCoordinates,
+      },
+    });
+
     return updated;
   }
 
@@ -305,6 +796,13 @@ export class JobsService {
         type: 'SUCCESS',
         linkUrl: `/earnings`,
       },
+    });
+
+    await this.auditLog?.log({
+      action: 'PLUMBER_PAYOUT_RELEASED',
+      entity: 'Job',
+      entityId: jobId,
+      details: { jobNumber: job.jobNumber, plumberId: job.plumberId, amount: earning.netAmount },
     });
 
     return { message: `Plumber payout of ₹${earning.netAmount} released successfully!`, amount: earning.netAmount };
@@ -355,7 +853,18 @@ export class JobsService {
         data: {
           jobId,
           status: 'ASSIGNED',
-          notes: `Technician rejected work order. Reason: ${rejectionReason || 'Unavailable'}`,
+          notes: `Technician ${job.plumber?.fullName || plumberId} rejected work order. Reason: ${rejectionReason || 'Unavailable'}`,
+        },
+      });
+
+      await this.auditLog?.log({
+        action: 'PLUMBER_JOB_REJECTED',
+        entity: 'Plumber',
+        entityId: plumberId,
+        details: {
+          jobId,
+          jobNumber: job.jobNumber,
+          reason: rejectionReason || 'Unavailable',
         },
       });
 
@@ -479,6 +988,11 @@ export class JobsService {
     };
     if (dto.status === 'COMPLETED') {
       autoOutcome = await this.finalizeCompletionPayoutAndAutoAssign(jobId, job.plumberId);
+    } else if (dto.status === 'CANCELLED' && job.plumberId) {
+      await this.prisma.plumber.update({
+        where: { id: job.plumberId },
+        data: { availability: 'AVAILABLE' },
+      }).catch(() => {});
     }
 
     // Notify Admin of milestone
