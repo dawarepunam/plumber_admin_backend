@@ -78,13 +78,13 @@ export class BookingsService {
     quotationId?: string;
     serviceId?: string;
     scheduledDate: string;
-    scheduledSlot: string;
-    estimatedCost: number;
+    scheduledSlot?: string;
+    estimatedCost?: number;
     notes?: string;
     advancePaymentRef?: string;
     advanceAmountPaid?: number;
   }) {
-    if (!dto.customerId || !dto.scheduledDate) {
+    if (!dto || !dto.customerId || !dto.scheduledDate) {
       throw new BadRequestException('Customer and scheduled date are required');
     }
 
