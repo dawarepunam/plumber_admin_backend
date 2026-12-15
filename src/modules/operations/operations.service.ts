@@ -988,6 +988,34 @@ export class OperationsService {
     return this.prisma.systemSetting.findMany();
   }
 
+  async updateSettings(settings: Record<string, any>) {
+    const entries = Object.entries(settings || {}).filter(([k]) => !!k);
+    if (!entries.length) {
+      throw new BadRequestException('At least one setting key is required');
+    }
+    const categoryMap: Record<string, string> = {
+      gstRate: 'TAX',
+      emergencySurcharge: 'PRICING',
+      hubRadiusKm: 'GENERAL',
+      companyName: 'GENERAL',
+      helpline: 'GENERAL',
+      gstin: 'TAX',
+    };
+    return this.prisma.$transaction(
+      entries.map(([key, val]) =>
+        this.prisma.systemSetting.upsert({
+          where: { key },
+          update: { value: String(val ?? '') },
+          create: {
+            key,
+            value: String(val ?? ''),
+            category: categoryMap[key] || 'GENERAL',
+          },
+        }),
+      ),
+    );
+  }
+
   // Users & Roles
   async getUsers() {
     return this.prisma.user.findMany({

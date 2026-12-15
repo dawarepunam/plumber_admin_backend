@@ -252,6 +252,14 @@ export class OperationsController {
   @ApiOperation({ summary: 'List system configuration settings' })
   getSettings() { return this.opsService.getSettings(); }
 
+  @Patch('settings')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Update system configuration settings' })
+  updateSettings(@Body() body: Record<string, any>) {
+    return this.opsService.updateSettings(body);
+  }
+
   @Get('users')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
