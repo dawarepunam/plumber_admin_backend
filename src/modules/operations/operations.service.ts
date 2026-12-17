@@ -844,9 +844,126 @@ export class OperationsService {
   // Suppliers & POs
   async getSuppliers() {
     return this.prisma.supplier.findMany({
-      include: { purchaseOrders: true },
+      include: {
+        purchaseOrders: {
+          include: {
+            items: {
+              include: { material: { select: { id: true, itemCode: true, name: true, unit: true } } },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
       orderBy: { companyName: 'asc' },
     });
+  }
+
+  async createSupplier(
+    dto: {
+      companyName: string;
+      contactPerson: string;
+      email: string;
+      phone: string;
+      address: string;
+      city: string;
+      taxNumber?: string;
+      paymentTerms?: string;
+    },
+    adminUserId?: string,
+  ) {
+    const supplierCode = `SUPP-${Date.now().toString().slice(-6)}`;
+    const supplier = await this.prisma.supplier.create({
+      data: {
+        supplierCode,
+        companyName: dto.companyName.trim(),
+        contactPerson: dto.contactPerson.trim(),
+        email: dto.email.trim().toLowerCase(),
+        phone: dto.phone.trim(),
+        address: dto.address.trim(),
+        city: dto.city.trim(),
+        taxNumber: dto.taxNumber?.trim() || null,
+        paymentTerms: dto.paymentTerms?.trim() || 'Net 30',
+        isActive: true,
+      },
+      include: { purchaseOrders: true },
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'CREATE_SUPPLIER',
+        entity: 'Supplier',
+        entityId: supplier.id,
+        details: { supplierCode: supplier.supplierCode, companyName: supplier.companyName },
+      },
+    }).catch(() => {});
+
+    return supplier;
+  }
+
+  async createPurchaseOrder(
+    dto: {
+      supplierId: string;
+      items: Array<{ materialId: string; quantityOrdered: number; unitPrice: number }>;
+      notes?: string;
+    },
+    adminUserId?: string,
+  ) {
+    const po = await this.prisma.$transaction(async (tx) => {
+      const supplier = await tx.supplier.findUnique({ where: { id: dto.supplierId } });
+      if (!supplier) {
+        throw new NotFoundException('Supplier not found');
+      }
+
+      const materialIds = dto.items.map((i) => i.materialId);
+      const materials = await tx.material.findMany({ where: { id: { in: materialIds } } });
+      const matMap = new Map(materials.map((m) => [m.id, m]));
+
+      let totalAmount = 0;
+      const poItemsData = dto.items.map((item) => {
+        if (!matMap.has(item.materialId)) {
+          throw new BadRequestException(`Invalid material ID: ${item.materialId}`);
+        }
+        const qty = Math.max(1, Number(item.quantityOrdered));
+        const price = Math.max(0, Number(item.unitPrice));
+        const lineTotal = qty * price;
+        totalAmount += lineTotal;
+        return {
+          materialId: item.materialId,
+          quantityOrdered: qty,
+          unitPrice: price,
+          totalPrice: lineTotal,
+        };
+      });
+
+      const poNumber = `PO-${Date.now().toString().slice(-6)}`;
+      return tx.purchaseOrder.create({
+        data: {
+          poNumber,
+          supplierId: supplier.id,
+          status: 'ORDERED',
+          totalAmount,
+          notes: dto.notes?.trim() || null,
+          items: { create: poItemsData },
+        },
+        include: {
+          supplier: true,
+          items: { include: { material: { select: { id: true, itemCode: true, name: true, unit: true } } } },
+        },
+      });
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'CREATE_PURCHASE_ORDER',
+        entity: 'PurchaseOrder',
+        entityId: po.id,
+        details: { poNumber: po.poNumber, supplierId: po.supplierId, totalAmount: Number(po.totalAmount) },
+      },
+    }).catch(() => {});
+
+    return po;
   }
 
   // Material Requests
@@ -1534,11 +1651,12 @@ export class OperationsService {
   }
 
   async getNotifications(recipient: string) {
+    const isAll = recipient === 'ALL';
     const targets = recipient.startsWith('CUSTOMER_') ? [recipient, 'CUSTOMER'] : [recipient];
     const items = await this.prisma.notification.findMany({
-      where: { recipient: { in: targets } },
+      ...(isAll ? {} : { where: { recipient: { in: targets } } }),
       orderBy: { createdAt: 'desc' },
-      take: 30,
+      take: isAll ? 50 : 30,
     });
     const unreadCount = items.filter((n) => !n.isRead).length;
     return { items, unreadCount };
@@ -1551,10 +1669,11 @@ export class OperationsService {
     });
   }
 
-  async markAllNotificationsRead(recipient: string) {
-    const targets = recipient.startsWith('CUSTOMER_') ? [recipient, 'CUSTOMER'] : [recipient];
+  async markAllNotificationsRead(recipient?: string) {
+    const isAll = !recipient || recipient === 'ALL';
+    const targets = !isAll && recipient.startsWith('CUSTOMER_') ? [recipient, 'CUSTOMER'] : [recipient || 'CUSTOMER'];
     await this.prisma.notification.updateMany({
-      where: { recipient: { in: targets }, isRead: false },
+      where: isAll ? { isRead: false } : { recipient: { in: targets }, isRead: false },
       data: { isRead: true },
     });
     return { message: 'All notifications marked as read.' };

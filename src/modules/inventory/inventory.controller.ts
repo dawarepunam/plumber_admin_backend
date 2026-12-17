@@ -1,10 +1,23 @@
-import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PrismaService } from '../../database/prisma.service';
+import { AuditLogService } from '../../common/services/audit-log.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
+import { AdjustStockDto, CreateMaterialDto } from './dto/inventory.dto';
 
 const DEFAULT_PLUMBING_MATERIALS = [
   {
@@ -158,7 +171,10 @@ const DEFAULT_PLUMBING_MATERIALS = [
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('inventory')
 export class InventoryController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditLog: AuditLogService,
+  ) {}
 
   @Get('materials')
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.PLUMBER)
@@ -190,44 +206,142 @@ export class InventoryController {
   @Post('materials')
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'Admin: Add a new plumbing material / part to central inventory' })
-  async createMaterial(
-    @Body()
-    body: {
-      name: string;
-      category?: string;
-      unit?: string;
-      physicalStock?: number;
-      purchasePrice?: number;
-      sellingPrice?: number;
-      locationBin?: string;
-    },
-  ) {
+  async createMaterial(@Body() body: CreateMaterialDto, @Req() req: any) {
     const cleanName = (body.name || '').trim();
-    const itemCode = `MAT-${Date.now().toString().slice(-5)}`;
-    const stock = Math.max(1, Number(body.physicalStock) || 25);
-    const pPrice = Math.max(1, Number(body.purchasePrice) || 150);
-    const sPrice = Math.max(pPrice, Number(body.sellingPrice) || Math.round(pPrice * 1.4));
+    if (!cleanName) {
+      throw new BadRequestException('Material name is required');
+    }
 
-    const created = await this.prisma.material.create({
-      data: {
-        itemCode,
-        name: cleanName || 'Custom Plumbing Part',
-        category: (body.category || 'Shower & Bath').trim(),
-        unit: (body.unit || 'pcs').trim(),
-        purchasePrice: pPrice,
-        sellingPrice: sPrice,
-        physicalStock: stock,
-        reservedStock: 0,
-        minStockAlert: 5,
-        locationBin: (body.locationBin || 'Shelf G-1').trim(),
-      },
+    const itemCode = `MAT-${Date.now().toString().slice(-6)}`;
+    const stock = Math.max(0, Number(body.physicalStock ?? 0));
+    const pPrice = Math.max(0, Number(body.purchasePrice ?? 0));
+    const sPrice = Math.max(pPrice, Number(body.sellingPrice ?? pPrice));
+    const minAlert = Math.max(0, Number(body.minStockAlert ?? 5));
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const mat = await tx.material.create({
+        data: {
+          itemCode,
+          name: cleanName,
+          category: (body.category || 'General').trim(),
+          unit: (body.unit || 'pcs').trim(),
+          purchasePrice: pPrice,
+          sellingPrice: sPrice,
+          physicalStock: stock,
+          reservedStock: 0,
+          minStockAlert: minAlert,
+          locationBin: (body.locationBin || 'General Rack').trim(),
+        },
+      });
+
+      if (stock > 0) {
+        await tx.stockLedger.create({
+          data: {
+            materialId: mat.id,
+            type: 'OPENING',
+            quantity: stock,
+            previousStock: 0,
+            newStock: stock,
+            referenceId: mat.itemCode,
+            notes: 'Opening stock recorded on material creation',
+          },
+        });
+      }
+
+      return mat;
+    });
+
+    await this.auditLog.log({
+      userId: req?.user?.userId || req?.user?.sub || null,
+      action: 'CREATE_INVENTORY_MATERIAL',
+      entity: 'Material',
+      entityId: created.id,
+      details: { itemCode: created.itemCode, name: created.name, physicalStock: created.physicalStock },
     });
 
     return {
       ...created,
       purchasePrice: Number(created.purchasePrice),
       sellingPrice: Number(created.sellingPrice),
-      availableStock: created.physicalStock,
+      availableStock: Math.max(0, created.physicalStock - created.reservedStock),
+    };
+  }
+
+  @Patch('materials/:id/adjust-stock')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Admin: Transaction-safe inventory stock adjustment with StockLedger entry' })
+  async adjustStock(@Param('id') id: string, @Body() dto: AdjustStockDto, @Req() req: any) {
+    if (!id) {
+      throw new BadRequestException('Material ID is required');
+    }
+    const delta = Number(dto.quantityDelta);
+    if (!Number.isInteger(delta) || delta === 0) {
+      throw new BadRequestException('Stock adjustment quantity must be a non-zero integer');
+    }
+    if (dto.type === 'PURCHASE_RECEIPT' && delta <= 0) {
+      throw new BadRequestException('Purchase receipt quantity must be positive');
+    }
+    if (dto.type === 'WRITE_OFF' && delta >= 0) {
+      throw new BadRequestException('Write-off quantity delta must be negative');
+    }
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.material.findUnique({ where: { id } });
+      if (!existing) {
+        throw new NotFoundException('Material not found');
+      }
+
+      const previousStock = existing.physicalStock;
+      const newStock = previousStock + delta;
+      if (newStock < 0) {
+        throw new BadRequestException(`Cannot reduce physical stock below 0 (current: ${previousStock})`);
+      }
+      if (newStock < existing.reservedStock) {
+        throw new BadRequestException(
+          `Cannot reduce physical stock below reserved stock (${existing.reservedStock} ${existing.unit})`,
+        );
+      }
+
+      const updated = await tx.material.update({
+        where: { id },
+        data: { physicalStock: newStock },
+      });
+
+      const ledger = await tx.stockLedger.create({
+        data: {
+          materialId: id,
+          type: dto.type,
+          quantity: delta,
+          previousStock,
+          newStock,
+          referenceId: updated.itemCode,
+          notes: (dto.notes || '').trim() || `Admin ${dto.type.toLowerCase()}`,
+        },
+      });
+
+      return { updated, ledger };
+    });
+
+    await this.auditLog.log({
+      userId: req?.user?.userId || req?.user?.sub || null,
+      action: 'ADJUST_INVENTORY_STOCK',
+      entity: 'Material',
+      entityId: id,
+      details: {
+        itemCode: result.updated.itemCode,
+        type: dto.type,
+        quantityDelta: delta,
+        previousStock: result.ledger.previousStock,
+        newStock: result.ledger.newStock,
+      },
+    });
+
+    return {
+      ...result.updated,
+      purchasePrice: Number(result.updated.purchasePrice),
+      sellingPrice: Number(result.updated.sellingPrice),
+      availableStock: Math.max(0, result.updated.physicalStock - result.updated.reservedStock),
+      ledger: result.ledger,
     };
   }
 }

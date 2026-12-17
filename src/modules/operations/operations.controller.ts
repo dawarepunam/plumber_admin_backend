@@ -1,10 +1,11 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { OperationsService } from './operations.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
+import { CreatePurchaseOrderDto, CreateSupplierDto } from './dto/procurement.dto';
 
 @ApiTags('Operations & Enterprise Hub')
 @ApiBearerAuth('JWT-auth')
@@ -158,6 +159,22 @@ export class OperationsController {
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List suppliers & PO history' })
   getSuppliers() { return this.opsService.getSuppliers(); }
+
+  @Post('suppliers')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Create a new plumbing vendor / supplier' })
+  createSupplier(@Body() dto: CreateSupplierDto, @Req() req: any) {
+    return this.opsService.createSupplier(dto, req?.user?.userId || req?.user?.sub);
+  }
+
+  @Post('purchase-orders')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Create a purchase order for a supplier' })
+  createPurchaseOrder(@Body() dto: CreatePurchaseOrderDto, @Req() req: any) {
+    return this.opsService.createPurchaseOrder(dto, req?.user?.userId || req?.user?.sub);
+  }
 
   @Get('material-requests')
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -393,8 +410,16 @@ export class OperationsController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR, UserRole.PLUMBER, UserRole.CUSTOMER)
   @ApiOperation({ summary: 'Mark all notifications for a recipient as read' })
-  markAllNotificationsRead(@Body() body: { recipient: string }) {
-    return this.opsService.markAllNotificationsRead(body.recipient || 'CUSTOMER');
+  markAllNotificationsRead(@Body() body: { recipient?: string }) {
+    return this.opsService.markAllNotificationsRead(body?.recipient || 'CUSTOMER');
+  }
+
+  @Patch('notifications/mark-all-read')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR, UserRole.PLUMBER, UserRole.CUSTOMER)
+  @ApiOperation({ summary: 'Mark all notifications for a recipient as read (alias)' })
+  markAllNotificationsReadAlias(@Body() body: { recipient?: string }) {
+    return this.opsService.markAllNotificationsRead(body?.recipient || 'ALL');
   }
 
 }
