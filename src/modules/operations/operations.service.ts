@@ -1,5 +1,6 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
+import { UserRole, UserStatus } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { AuditLogService } from '../../common/services/audit-log.service';
 
@@ -1008,6 +1009,88 @@ export class OperationsService {
     });
   }
 
+  async createExpense(
+    dto: { category: string; amount: number; description: string; expenseDate?: string; receiptUrl?: string },
+    approvedBy?: string,
+    adminUserId?: string,
+  ) {
+    const expenseCode = `EXP-${Date.now().toString().slice(-6)}`;
+    const parsedDate = dto.expenseDate ? new Date(dto.expenseDate) : new Date();
+    if (isNaN(parsedDate.getTime())) {
+      throw new BadRequestException('Invalid expense date');
+    }
+    const created = await this.prisma.expense.create({
+      data: {
+        expenseCode,
+        category: dto.category.trim(),
+        amount: Number(dto.amount),
+        description: dto.description.trim(),
+        expenseDate: parsedDate,
+        receiptUrl: dto.receiptUrl?.trim() || null,
+        approvedBy: approvedBy || 'Admin',
+      },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'CREATE_EXPENSE',
+        entity: 'Expense',
+        entityId: created.id,
+        details: { expenseCode: created.expenseCode, category: created.category, amount: Number(created.amount) },
+      },
+    }).catch(() => {});
+    return created;
+  }
+
+  async updateExpense(
+    id: string,
+    dto: { category?: string; amount?: number; description?: string; expenseDate?: string; receiptUrl?: string },
+    adminUserId?: string,
+  ) {
+    const existing = await this.prisma.expense.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Expense record not found');
+
+    const data: any = {};
+    if (dto.category !== undefined) data.category = dto.category.trim();
+    if (dto.amount !== undefined) data.amount = Number(dto.amount);
+    if (dto.description !== undefined) data.description = dto.description.trim();
+    if (dto.receiptUrl !== undefined) data.receiptUrl = dto.receiptUrl?.trim() || null;
+    if (dto.expenseDate !== undefined) {
+      const d = new Date(dto.expenseDate);
+      if (isNaN(d.getTime())) throw new BadRequestException('Invalid expense date');
+      data.expenseDate = d;
+    }
+
+    const updated = await this.prisma.expense.update({ where: { id }, data });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'UPDATE_EXPENSE',
+        entity: 'Expense',
+        entityId: updated.id,
+        details: { expenseCode: updated.expenseCode, ...data },
+      },
+    }).catch(() => {});
+    return updated;
+  }
+
+  async deleteExpense(id: string, adminUserId?: string) {
+    const existing = await this.prisma.expense.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Expense record not found');
+
+    await this.prisma.expense.delete({ where: { id } });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'DELETE_EXPENSE',
+        entity: 'Expense',
+        entityId: id,
+        details: { expenseCode: existing.expenseCode, amount: Number(existing.amount) },
+      },
+    }).catch(() => {});
+    return { message: 'Expense deleted', id };
+  }
+
   // Quality & Support: Inspections, Complaints, WarrantyAMC
   async getInspections() {
     return this.prisma.inspection.findMany({
@@ -1148,6 +1231,127 @@ export class OperationsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  async createUser(
+    dto: { firstName: string; lastName: string; email: string; phone?: string; password: string; role: UserRole },
+    adminUserId?: string,
+  ) {
+    const email = dto.email.trim().toLowerCase();
+    const existing = await this.prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      throw new ConflictException('A user with this email already exists');
+    }
+    const passwordHash = await argon2.hash(dto.password.trim());
+    const created = await this.prisma.user.create({
+      data: {
+        email,
+        phone: dto.phone?.trim() || null,
+        passwordHash,
+        firstName: dto.firstName.trim(),
+        lastName: dto.lastName.trim(),
+        role: dto.role,
+        status: UserStatus.ACTIVE,
+      },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'CREATE_SYSTEM_USER',
+        entity: 'User',
+        entityId: created.id,
+        details: { email: created.email, role: created.role },
+      },
+    }).catch(() => {});
+    return created;
+  }
+
+  async updateUserStatus(id: string, status: UserStatus, adminUserId?: string) {
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target) throw new NotFoundException('User not found');
+
+    if (target.role === UserRole.SUPER_ADMIN && status !== UserStatus.ACTIVE) {
+      const activeSupers = await this.prisma.user.count({
+        where: { role: UserRole.SUPER_ADMIN, status: UserStatus.ACTIVE },
+      });
+      if (activeSupers <= 1 && target.status === UserStatus.ACTIVE) {
+        throw new BadRequestException('Cannot deactivate the last active SUPER_ADMIN');
+      }
+    }
+
+    const updated = await this.prisma.user.update({
+      where: { id },
+      data: { status },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'UPDATE_USER_STATUS',
+        entity: 'User',
+        entityId: updated.id,
+        details: { email: updated.email, previousStatus: target.status, newStatus: status },
+      },
+    }).catch(() => {});
+    return updated;
+  }
+
+  async updateUserRole(id: string, role: UserRole, adminUserId?: string) {
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target) throw new NotFoundException('User not found');
+
+    if (target.role === UserRole.SUPER_ADMIN && role !== UserRole.SUPER_ADMIN) {
+      const activeSupers = await this.prisma.user.count({
+        where: { role: UserRole.SUPER_ADMIN, status: UserStatus.ACTIVE },
+      });
+      if (activeSupers <= 1 && target.status === UserStatus.ACTIVE) {
+        throw new BadRequestException('Cannot demote the last active SUPER_ADMIN');
+      }
+    }
+
+    const updated = await this.prisma.user.update({
+      where: { id },
+      data: { role },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'UPDATE_USER_ROLE',
+        entity: 'User',
+        entityId: updated.id,
+        details: { email: updated.email, previousRole: target.role, newRole: role },
+      },
+    }).catch(() => {});
+    return updated;
   }
 
   // Plumber Payouts & Daily Batches

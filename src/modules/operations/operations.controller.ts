@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { OperationsService } from './operations.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -6,6 +6,13 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
 import { CreatePurchaseOrderDto, CreateSupplierDto } from './dto/procurement.dto';
+import {
+  CreateExpenseDto,
+  CreateSystemUserDto,
+  UpdateExpenseDto,
+  UpdateUserRoleDto,
+  UpdateUserStatusDto,
+} from './dto/admin-users-expenses.dto';
 
 @ApiTags('Operations & Enterprise Hub')
 @ApiBearerAuth('JWT-auth')
@@ -200,6 +207,30 @@ export class OperationsController {
   @ApiOperation({ summary: 'List operational expenses' })
   getExpenses() { return this.opsService.getExpenses(); }
 
+  @Post('expenses')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Create operational expense' })
+  createExpense(@Body() dto: CreateExpenseDto, @Req() req: any) {
+    return this.opsService.createExpense(dto, req?.user?.email || req?.user?.userId, req?.user?.userId || req?.user?.sub);
+  }
+
+  @Patch('expenses/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Update operational expense' })
+  updateExpense(@Param('id') id: string, @Body() dto: UpdateExpenseDto, @Req() req: any) {
+    return this.opsService.updateExpense(id, dto, req?.user?.userId || req?.user?.sub);
+  }
+
+  @Delete('expenses/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Delete operational expense' })
+  deleteExpense(@Param('id') id: string, @Req() req: any) {
+    return this.opsService.deleteExpense(id, req?.user?.userId || req?.user?.sub);
+  }
+
   @Get('inspections')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER, UserRole.SUPERVISOR)
@@ -282,6 +313,30 @@ export class OperationsController {
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @ApiOperation({ summary: 'List all system users and administrative roles' })
   getUsers() { return this.opsService.getUsers(); }
+
+  @Post('users')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'SUPER_ADMIN: Create a new system user' })
+  createUser(@Body() dto: CreateSystemUserDto, @Req() req: any) {
+    return this.opsService.createUser(dto, req?.user?.userId || req?.user?.sub);
+  }
+
+  @Patch('users/:id/status')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'SUPER_ADMIN: Update user account status' })
+  updateUserStatus(@Param('id') id: string, @Body() dto: UpdateUserStatusDto, @Req() req: any) {
+    return this.opsService.updateUserStatus(id, dto.status, req?.user?.userId || req?.user?.sub);
+  }
+
+  @Patch('users/:id/role')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'SUPER_ADMIN: Update user role' })
+  updateUserRole(@Param('id') id: string, @Body() dto: UpdateUserRoleDto, @Req() req: any) {
+    return this.opsService.updateUserRole(id, dto.role, req?.user?.userId || req?.user?.sub);
+  }
 
   @Get('payouts')
   @UseGuards(JwtAuthGuard, RolesGuard)
