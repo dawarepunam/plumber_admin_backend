@@ -967,6 +967,107 @@ export class OperationsService {
     return po;
   }
 
+  async receivePurchaseOrder(
+    poId: string,
+    dto: { items: Array<{ materialId: string; quantityReceived: number }>; remarks?: string },
+    receivedBy: string,
+    adminUserId?: string,
+  ) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      const po = await tx.purchaseOrder.findUnique({
+        where: { id: poId },
+        include: { items: true, goodsReceipts: true },
+      });
+      if (!po) throw new NotFoundException('Purchase order not found');
+      if (po.status === 'RECEIVED') {
+        throw new BadRequestException('Purchase order has already been fully received');
+      }
+      if (po.status === 'CANCELLED') {
+        throw new BadRequestException('Cannot receive goods for a cancelled purchase order');
+      }
+
+      const poItemMap = new Map(po.items.map((i) => [i.materialId, i]));
+      const priorLedgers = await tx.stockLedger.findMany({
+        where: { referenceId: po.poNumber, type: 'PURCHASE_RECEIPT' },
+      });
+      const alreadyReceivedMap = new Map<string, number>();
+      for (const l of priorLedgers) {
+        alreadyReceivedMap.set(l.materialId, (alreadyReceivedMap.get(l.materialId) || 0) + l.quantity);
+      }
+
+      for (const rec of dto.items) {
+        const poItem = poItemMap.get(rec.materialId);
+        if (!poItem) {
+          throw new BadRequestException(`Material ${rec.materialId} is not part of PO ${po.poNumber}`);
+        }
+        const prevQty = alreadyReceivedMap.get(rec.materialId) || 0;
+        const remaining = poItem.quantityOrdered - prevQty;
+        if (rec.quantityReceived > remaining) {
+          throw new BadRequestException(
+            `Over-receipt prevented: only ${remaining} remaining for material ${rec.materialId}`,
+          );
+        }
+
+        const mat = await tx.material.findUnique({ where: { id: rec.materialId } });
+        if (!mat) throw new NotFoundException(`Material ${rec.materialId} not found`);
+
+        const newStock = mat.physicalStock + rec.quantityReceived;
+        await tx.material.update({
+          where: { id: mat.id },
+          data: { physicalStock: newStock },
+        });
+        await tx.stockLedger.create({
+          data: {
+            materialId: mat.id,
+            type: 'PURCHASE_RECEIPT',
+            quantity: rec.quantityReceived,
+            previousStock: mat.physicalStock,
+            newStock,
+            referenceId: po.poNumber,
+            notes: dto.remarks?.trim() || `Goods receipt for ${po.poNumber}`,
+          },
+        });
+        alreadyReceivedMap.set(rec.materialId, prevQty + rec.quantityReceived);
+      }
+
+      const grnNumber = `GRN-${Date.now().toString().slice(-6)}`;
+      const grn = await tx.goodsReceipt.create({
+        data: {
+          grnNumber,
+          purchaseOrderId: po.id,
+          receivedBy,
+          remarks: dto.remarks?.trim() || null,
+        },
+      });
+
+      const allReceived = po.items.every(
+        (item) => (alreadyReceivedMap.get(item.materialId) || 0) >= item.quantityOrdered,
+      );
+      const nextStatus = allReceived ? 'RECEIVED' : 'PARTIALLY_RECEIVED';
+      const updatedPo = await tx.purchaseOrder.update({
+        where: { id: po.id },
+        data: { status: nextStatus },
+      });
+
+      return { grn, purchaseOrder: updatedPo };
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'RECEIVE_PURCHASE_ORDER',
+        entity: 'PurchaseOrder',
+        entityId: poId,
+        details: {
+          grnNumber: result.grn.grnNumber,
+          status: result.purchaseOrder.status,
+        },
+      },
+    }).catch(() => {});
+
+    return result;
+  }
+
   // Material Requests
   async getMaterialRequests() {
     return this.prisma.materialRequest.findMany({
@@ -997,9 +1098,89 @@ export class OperationsService {
         customer: { select: { fullName: true, phone: true } },
         booking: { select: { bookingNumber: true } },
         invoice: { select: { invoiceNumber: true } },
+        refunds: true,
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  async getRefunds() {
+    return this.prisma.refund.findMany({
+      include: {
+        payment: {
+          include: {
+            customer: { select: { fullName: true, phone: true } },
+            booking: { select: { bookingNumber: true } },
+          },
+        },
+      },
+      orderBy: { refundDate: 'desc' },
+    });
+  }
+
+  async createRefund(
+    paymentId: string,
+    dto: { amount: number; reason: string },
+    adminUserId?: string,
+  ) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.findUnique({
+        where: { id: paymentId },
+        include: { refunds: true },
+      });
+      if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.status === 'REFUNDED') {
+        throw new BadRequestException('Payment has already been fully refunded');
+      }
+      if (payment.status !== 'PAID') {
+        throw new BadRequestException(`Cannot refund payment with status ${payment.status}`);
+      }
+
+      const alreadyRefunded = payment.refunds.reduce((s, r) => s + Number(r.amount || 0), 0);
+      const remaining = Number(payment.amount) - alreadyRefunded;
+      const reqAmount = Number(dto.amount);
+      if (reqAmount > remaining + 0.001) {
+        throw new BadRequestException(
+          `Refund amount (₹${reqAmount}) exceeds remaining refundable balance (₹${remaining.toFixed(2)})`,
+        );
+      }
+
+      const refundNumber = `REF-${Date.now().toString().slice(-6)}`;
+      const refund = await tx.refund.create({
+        data: {
+          refundNumber,
+          paymentId: payment.id,
+          amount: reqAmount,
+          reason: dto.reason.trim(),
+          status: 'PROCESSED',
+        },
+      });
+
+      const fullyRefunded = alreadyRefunded + reqAmount >= Number(payment.amount) - 0.001;
+      const updatedPayment = await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: fullyRefunded ? 'REFUNDED' : 'PAID' },
+      });
+
+      return { refund, payment: updatedPayment };
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        userId: adminUserId || null,
+        action: 'CREATE_REFUND',
+        entity: 'Refund',
+        entityId: result.refund.id,
+        details: {
+          refundNumber: result.refund.refundNumber,
+          paymentId,
+          amount: Number(result.refund.amount),
+          reason: result.refund.reason,
+        },
+      },
+    }).catch(() => {});
+
+    return result;
   }
 
   // Expenses

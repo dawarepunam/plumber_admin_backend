@@ -5,7 +5,12 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
-import { CreatePurchaseOrderDto, CreateSupplierDto } from './dto/procurement.dto';
+import {
+  CreatePurchaseOrderDto,
+  CreateRefundDto,
+  CreateSupplierDto,
+  ReceivePurchaseOrderDto,
+} from './dto/procurement.dto';
 import {
   CreateExpenseDto,
   CreateSystemUserDto,
@@ -183,6 +188,14 @@ export class OperationsController {
     return this.opsService.createPurchaseOrder(dto, req?.user?.userId || req?.user?.sub);
   }
 
+  @Post('purchase-orders/:id/receive')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Receive goods (partial/full GRN) for a purchase order' })
+  receivePurchaseOrder(@Param('id') id: string, @Body() dto: ReceivePurchaseOrderDto, @Req() req: any) {
+    return this.opsService.receivePurchaseOrder(id, dto, req?.user?.email || req?.user?.userId || 'Admin', req?.user?.userId || req?.user?.sub);
+  }
+
   @Get('material-requests')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
@@ -200,6 +213,20 @@ export class OperationsController {
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
   @ApiOperation({ summary: 'List payments and transaction records' })
   getPayments() { return this.opsService.getPayments(); }
+
+  @Get('refunds')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DISPATCHER)
+  @ApiOperation({ summary: 'List customer refunds' })
+  getRefunds() { return this.opsService.getRefunds(); }
+
+  @Post('payments/:id/refund')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Process partial or full refund for a paid payment' })
+  createRefund(@Param('id') id: string, @Body() dto: CreateRefundDto, @Req() req: any) {
+    return this.opsService.createRefund(id, dto, req?.user?.userId || req?.user?.sub);
+  }
 
   @Get('expenses')
   @UseGuards(JwtAuthGuard, RolesGuard)

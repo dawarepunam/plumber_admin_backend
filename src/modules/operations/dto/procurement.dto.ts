@@ -80,3 +80,43 @@ export class CreatePurchaseOrderDto {
   @IsOptional()
   notes?: string;
 }
+
+export class ReceivePurchaseOrderItemDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty({ message: 'Material ID is required' })
+  materialId: string;
+
+  @ApiProperty()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1, { message: 'Quantity received must be at least 1' })
+  quantityReceived: number;
+}
+
+export class ReceivePurchaseOrderDto {
+  @ApiProperty({ type: [ReceivePurchaseOrderItemDto] })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'At least one received item is required' })
+  @ValidateNested({ each: true })
+  @Type(() => ReceivePurchaseOrderItemDto)
+  items: ReceivePurchaseOrderItemDto[];
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  remarks?: string;
+}
+
+export class CreateRefundDto {
+  @ApiProperty()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.01, { message: 'Refund amount must be greater than 0' })
+  amount: number;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty({ message: 'Refund reason is required' })
+  reason: string;
+}
