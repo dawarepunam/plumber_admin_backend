@@ -16,23 +16,49 @@ export class MailService {
   constructor(private readonly configService: ConfigService) {}
 
   /**
-   * Send Email using Gmail SMTP Direct SSL (Port 465)
+   * Send Email using HTTPS Email Provider (Resend / Brevo) with Gmail SMTPS (Port 465) fallback
    */
   async sendMail(options: EmailOptions): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    const providerPref = (this.configService.get<string>('EMAIL_PROVIDER') || process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
+    const resendApiKey = (this.configService.get<string>('RESEND_API_KEY') || process.env.RESEND_API_KEY || '').trim();
+    const brevoApiKey = (this.configService.get<string>('BREVO_API_KEY') || process.env.BREVO_API_KEY || '').trim();
     const user = (this.configService.get<string>('EMAIL_USER') || process.env.EMAIL_USER || '').trim();
     const pass = (this.configService.get<string>('EMAIL_APP_PASSWORD') || process.env.EMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
     const host = this.configService.get<string>('EMAIL_HOST') || process.env.EMAIL_HOST || 'smtp.gmail.com';
     const port = 465; // Always use direct SSL 465 for smtp.gmail.com
     const fromName = this.configService.get<string>('EMAIL_FROM_NAME') || 'AquaPro Services';
-    const fromAddr = this.configService.get<string>('EMAIL_FROM_ADDRESS') || user || 'no-reply@aquapro.com';
+    const fromAddr = (this.configService.get<string>('EMAIL_FROM_ADDRESS') || process.env.EMAIL_FROM_ADDRESS || user || 'onboarding@resend.dev').trim();
 
     this.logger.log(`[AquaPro Mailer] Initiating email delivery to: ${options.to} | Subject: "${options.subject}"`);
 
+    if ((providerPref === 'resend' || (!providerPref && resendApiKey)) && resendApiKey) {
+      return this.deliverViaResend({
+        apiKey: resendApiKey,
+        from: `${fromName} <${fromAddr}>`,
+        to: options.to.trim(),
+        subject: options.subject,
+        html: options.html,
+        text: options.text,
+      });
+    }
+
+    if ((providerPref === 'brevo' || (!providerPref && brevoApiKey)) && brevoApiKey) {
+      return this.deliverViaBrevo({
+        apiKey: brevoApiKey,
+        fromName,
+        fromEmail: fromAddr,
+        to: options.to.trim(),
+        subject: options.subject,
+        html: options.html,
+        text: options.text,
+      });
+    }
+
     if (!user || !pass) {
-      this.logger.warn(`[AquaPro Mailer] Gmail credentials not configured in .env.`);
+      this.logger.warn(`[AquaPro Mailer] No email provider credentials configured (RESEND_API_KEY, BREVO_API_KEY, or EMAIL_USER/EMAIL_APP_PASSWORD).`);
       return {
         success: false,
-        error: 'Gmail credentials not configured in .env',
+        error: 'Email provider credentials not configured',
       };
     }
 
@@ -53,6 +79,96 @@ export class MailService {
     } catch (err: any) {
       this.logger.error(`[AquaPro Mailer] SMTP Transmission Error: ${err.message}`);
       return { success: false, error: err.message };
+    }
+  }
+
+  private async deliverViaResend(params: {
+    apiKey: string;
+    from: string;
+    to: string;
+    subject: string;
+    html: string;
+    text?: string;
+  }): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: params.from,
+          to: [params.to],
+          subject: params.subject,
+          html: params.html,
+          ...(params.text ? { text: params.text } : {}),
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.message || data?.error || `Resend API error (${res.status})`;
+        this.logger.error(`[AquaPro Mailer] Resend Error: ${msg}`);
+        return { success: false, error: msg };
+      }
+
+      this.logger.log(`[AquaPro Mailer] Resend email dispatched to: ${params.to} (id=${data?.id})`);
+      return { success: true, messageId: data?.id || `resend-${Date.now()}` };
+    } catch (err: any) {
+      const msg = err?.name === 'AbortError' ? 'Resend API request timed out' : (err?.message || 'Resend API request failed');
+      this.logger.error(`[AquaPro Mailer] Resend Exception: ${msg}`);
+      return { success: false, error: msg };
+    }
+  }
+
+  private async deliverViaBrevo(params: {
+    apiKey: string;
+    fromName: string;
+    fromEmail: string;
+    to: string;
+    subject: string;
+    html: string;
+    text?: string;
+  }): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': params.apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: params.fromName, email: params.fromEmail },
+          to: [{ email: params.to }],
+          subject: params.subject,
+          htmlContent: params.html,
+          ...(params.text ? { textContent: params.text } : {}),
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.message || data?.code || `Brevo API error (${res.status})`;
+        this.logger.error(`[AquaPro Mailer] Brevo Error: ${msg}`);
+        return { success: false, error: msg };
+      }
+
+      this.logger.log(`[AquaPro Mailer] Brevo email dispatched to: ${params.to} (id=${data?.messageId})`);
+      return { success: true, messageId: data?.messageId || `brevo-${Date.now()}` };
+    } catch (err: any) {
+      const msg = err?.name === 'AbortError' ? 'Brevo API request timed out' : (err?.message || 'Brevo API request failed');
+      this.logger.error(`[AquaPro Mailer] Brevo Exception: ${msg}`);
+      return { success: false, error: msg };
     }
   }
 
