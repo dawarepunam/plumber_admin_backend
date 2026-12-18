@@ -349,11 +349,14 @@ export class DashboardService {
           orderBy: { createdAt: 'desc' },
         }),
 
-        // Selected-period plumber registrations, including every verification
-        // status so the admin can review the period's complete registrations.
+        // Selected-period plumber registrations + currently AVAILABLE plumbers
+        // so the admin immediately sees who is online/available to assign work.
         this.prisma.plumber.findMany({
           where: {
-            createdAt: { gte: filterStartDate, lt: selectedRange.endExclusive },
+            OR: [
+              { createdAt: { gte: filterStartDate, lt: selectedRange.endExclusive } },
+              { availability: 'AVAILABLE' },
+            ],
           },
           take: 12,
           orderBy: { createdAt: 'desc' },
